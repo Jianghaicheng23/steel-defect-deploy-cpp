@@ -1,7 +1,7 @@
 # Steel Defect Deploy C++ (`steel_defect_deploy_cpp`)
 
 面向工业钢材表面缺陷检测（NEU-DET 六分类）的 **Linux C++17 端侧多后端异步推理部署框架**。  
-工程采用 **策略模式 (`IDetector`) + 三线程异步流水线 (`AsyncPipeline`) + 有界线程安全队列 (`BoundedSafeQueue`) + RAII 资源管理**，同时兼容 **ONNX Runtime (YOLOv8 / YOLOv5-Lite)** 与 **MNN FP16 (YOLOv5-Lite)**，并内置分段耗时统计、CSV 报表导出及 CTest 单元测试套件。
+工程采用 **策略模式 (`IDetector`) + 三线程异步流水线 (`AsyncPipeline`) + 有界线程安全队列 (`BoundedSafeQueue`) + RAII 资源管理**，同时兼容 **ONNX Runtime (YOLOv8 / YOLOv5-Lite)** 与 **MNN FP32/FP16 (YOLOv5-Lite)**，并内置分段耗时统计、CSV 报表导出及 CTest 单元测试套件。
 
 ---
 
@@ -43,11 +43,12 @@ steel_defect_deploy_cpp/
 │   ├── yolov5_lite_decoder.hpp       # YOLOv5-Lite 320x320 Anchor 解码器
 │   ├── ort_yolov8_detector.hpp       # ONNX Runtime YOLOv8 后端
 │   ├── ort_yolov5lite_detector.hpp   # ONNX Runtime YOLOv5-Lite 后端
-│   ├── mnn_yolov5lite_detector.hpp   # MNN FP16 YOLOv5-Lite 后端 (-DENABLE_MNN=ON)
+│   ├── mnn_yolov5lite_detector.hpp   # MNN FP32/FP16 YOLOv5-Lite 后端 (-DENABLE_MNN=ON)
 │   ├── frame_source.hpp              # 图像目录 / 视频文件 / 摄像头输入源抽象
 │   └── async_pipeline.hpp            # 同步基准 / 三线程异步流水线 / CSV 导出
 ├── src/                              # 对应实现与 CLI 主入口 main.cpp
 ├── tests/test_core.cpp               # CTest 单元测试（队列并发、LetterBox、NMS、解码数学）
+├── python_benchmark.py               # Python ORT 360 图双基线对标脚本（loop / numpy）
 ├── models/                           # 模型文件存放处
 ├── data/                             # 测试图像存放处
 └── output/                           # 画框输出与 CSV 报告
@@ -113,7 +114,7 @@ cmake --build build -j$(nproc)
   --input ./data/neu_det_sample60 --mode compare --threads 2
 
 ./build/steel_detect \
-  --backend mnn_v5lite --use-v5-class-thresh \
+  --backend mnn_v5lite --use-v5-class-thresh --mnn-precision low \
   --model ./models/best_se.mnn \
   --input ./data/neu_det_sample60 --mode async --threads 4 --overflow drop
 ```
@@ -162,18 +163,18 @@ cmake --build build -j$(nproc)
 ## 6. 多后端对比（ORT vs MNN FP32 vs MNN FP16）与内存安全体检
 
 
-### 1. 360 张 NEU-DET 全量多后端对标（`--threads 2 --use-v5-class-thresh --save-images 0`）
+### 1. 360 张 NEU-DET 全量多后端对标（同机热机 `--threads 2 --use-v5-class-thresh --save-images 0`）
 
 | 推理后端 & 模型 | 执行模式 | 总耗时 (ms) | 吞吐量 (FPS) | 平均纯推理 | 总检出数 | 精度对齐结论 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **ORT FP32** (`best_se_sim.onnx`) | 3-Thread Async | 7,974.19 | **45.15** | 22.03 ms | **798** | 基准 (100%) |
-| **MNN FP32** (`best_se_sim_fp32.mnn`) | Sync / Async | 10,845.51 / 10,938.40 | 33.19 / 32.91 | 28.53 / 30.25 ms | **798** | **100% 绝对一致** |
-| **MNN FP16** (`best_se.mnn`) | Sync / Async | 13,386.31 / 12,450.48 | 26.89 / 28.91 | 34.47 / 34.44 ms | 786 | 98.50% (-12 框) |
+| **ORT FP32** (`best_se_sim.onnx`) | Sync / 3-Thread Async | 7,550.69 / **7,057.44** | 47.68 / **51.01** | 19.23 / 19.48 ms | **798** | 基准 (100%) |
+| **MNN FP32** (`best_se_sim_fp32.mnn`, `normal`) | Sync / 3-Thread Async | 8,216.02 / 8,085.26 | 43.82 / 44.53 | 21.52 / 22.35 ms | **798** | **100% 绝对一致** |
+| **MNN FP16** (`best_se.mnn`, `low`) | Sync / 3-Thread Async | 7,667.32 / 7,440.53 | 46.95 / 48.38 | 20.06 / 20.55 ms | 786 | 98.50% (-12 框) |
 
 > **工程归因**：
 > 1. **MNN FP32 与 ORT FP32 798/798 完全一致**，验证了多后端接口解耦与 `MNN::Tensor::CAFFE` 数据排布零误差。
-> 2. **x86_64 下 FP16 反而慢于 FP32**：MNN 运行日志显示 `fp16:0`（x86 CPU 无原生 FP16 硬件指令集），开启 `Precision_Low` 触发额外反量化转换开销；FP16 算力加速收益需在支持 ARMv8.2 FP16/NPU 的端侧芯片体现。
-> 3. **FP16 掉框定位**：缺失的 12 框集中在 `crazing`(-6)、`patches`(-4，阈值 0.85)、`scratches`(-2，阈值 0.80)，因 FP16 10-bit 尾数在高置信度阈值边缘产生轻微舍入导致跌破阈值。
+> 2. **x86_64 AVX2 下 MNN FP16 实测略快于 MNN FP32（48.38 vs 44.53 FPS）**：核查本地 MNN 3.6.2 源码（`CPUBackend.cpp` 与 `AVX2Backend.cpp`）确认，x86_64 命中 `AVX2Backend` 时构造函数固定按 `Precision_Low` 运行，不会因精度开关额外拖慢推理；`best_se.mnn` 权重量化后体积减半（6 MB → 3 MB），内存足迹更小而略快于 MNN FP32，但最高吞吐仍为 `ORT FP32`（51.01 FPS）。
+> 3. **FP16 掉框定位**：经 2×2 `--mnn-precision normal/low` 控变量测试验证，FP32 模型两种模式下均检出 798 框、FP16 模型两种模式下均检出 786 框；缺失 12 框集中在 `crazing`(-6)、`patches`(-4，阈值 0.85)、`scratches`(-2，阈值 0.80)，源于模型离线 FP16 权重量化的 10-bit 尾数舍入。
 
 ### 2. Valgrind 内存零泄漏体检（Debug `-g` 构建）
 - `steel_tests`（6/6 单元测试）：`definitely lost: 0 bytes`, `indirectly lost: 0 bytes`, `ERROR SUMMARY: 0 errors`
