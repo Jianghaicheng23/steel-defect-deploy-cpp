@@ -18,12 +18,47 @@ IMG_SIZE = 320
 CLASS_CONF_THRESH = [0.20, 0.60, 0.85, 0.45, 0.35, 0.80]
 IOU_THRES = 0.45
 
+# YOLOv5 三个检测层的步长（相对 320×320 输入图像的像素数）。
+# 因此各层网格分别为 40×40、20×20、10×10；每个网格位置预测 3 个候选框。
+# 与下方 anchors 一一对应：步长较小的层通常负责较小目标，步长较大的层负责较大目标。
 STRIDES = [8, 16, 32]
+# 每个检测层的 3 个锚框先验尺寸，元素格式为 [宽, 高]，单位为输入图像像素。
+# 外层依次对应 STRIDES 中的 8、16、32；内层顺序对应该层的 3 个候选框。
+# 它们用于解码模型预测的宽高（见 postprocess 中 bw、bh 的计算），不是图像数据本身。
 ANCHORS = [
     [[10, 13], [16, 30], [33, 23]],
     [[30, 61], [62, 45], [59, 119]],
     [[116, 90], [156, 198], [373, 326]]
 ]
+CLASS_CONF_THRESH_ARR = np.array(CLASS_CONF_THRESH, dtype=np.float32)
+
+def _build_grid_tables():
+    gx_list, gy_list, stride_list, anc_w_list, anc_h_list = [], [], [], [], []
+    for l, stride in enumerate(STRIDES):
+        ny = nx = IMG_SIZE // stride
+        cell_count = ny * nx
+        yv, xv = np.meshgrid(
+            np.arange(ny, dtype=np.float32),
+            np.arange(nx, dtype=np.float32),
+            indexing="ij",
+        )
+        gx_list.append(np.tile(xv.reshape(-1), 3))
+        gy_list.append(np.tile(yv.reshape(-1), 3))
+        stride_list.append(np.full(3 * cell_count, stride, dtype=np.float32))
+
+        layer_anc = np.array(ANCHORS[l], dtype=np.float32)
+        anc_w_list.append(np.repeat(layer_anc[:, 0], cell_count))
+        anc_h_list.append(np.repeat(layer_anc[:, 1], cell_count))
+
+    return (
+        np.concatenate(gx_list),
+        np.concatenate(gy_list),
+        np.concatenate(stride_list),
+        np.concatenate(anc_w_list),
+        np.concatenate(anc_h_list),
+    )
+
+GRID_GX, GRID_GY, GRID_STRIDE, GRID_ANC_W, GRID_ANC_H = _build_grid_tables()
 
 def preprocess(image):
     h, w = image.shape[:2]
@@ -52,7 +87,7 @@ def iou(b1, b2):
     union = a1 + a2 - inter
     return inter / union if union > 0 else 0.0
 
-def postprocess(raw_out, scale, offset, orig_shape):
+def postprocess_loop(raw_out, scale, offset, orig_shape):
     h, w = orig_shape[:2]
     xo, yo = offset
     data = raw_out # (6300, 11)
@@ -100,6 +135,61 @@ def postprocess(raw_out, scale, offset, orig_shape):
                 all_dets.append((c, b[0], b[1], b[2], b[3], b[4]))
     return all_dets
 
+def postprocess_numpy(raw_out, scale, offset, orig_shape):
+    h, w = orig_shape[:2]
+    xo, yo = offset
+
+    cls_probs = raw_out[:, 5:]
+    best_cls = np.argmax(cls_probs, axis=1)
+    best_cls_prob = cls_probs[np.arange(raw_out.shape[0]), best_cls]
+    scores = raw_out[:, 4] * best_cls_prob
+
+    keep = scores > CLASS_CONF_THRESH_ARR[best_cls]
+    if not np.any(keep):
+        return []
+
+    p = raw_out[keep]
+    k_cls = best_cls[keep]
+    k_scores = scores[keep]
+
+    cx = (p[:, 0] * 2.0 - 0.5 + GRID_GX[keep]) * GRID_STRIDE[keep]
+    cy = (p[:, 1] * 2.0 - 0.5 + GRID_GY[keep]) * GRID_STRIDE[keep]
+    bw = (p[:, 2] * 2.0) ** 2 * GRID_ANC_W[keep]
+    bh = (p[:, 3] * 2.0) ** 2 * GRID_ANC_H[keep]
+
+    inv_scale = 1.0 / scale
+    x1 = np.clip((cx - bw * 0.5 - xo) * inv_scale, 0.0, float(w - 1))
+    y1 = np.clip((cy - bh * 0.5 - yo) * inv_scale, 0.0, float(h - 1))
+    x2 = np.clip((cx + bw * 0.5 - xo) * inv_scale, 0.0, float(w - 1))
+    y2 = np.clip((cy + bh * 0.5 - yo) * inv_scale, 0.0, float(h - 1))
+
+    all_dets = []
+    for c in range(len(CLASSES)):
+        cls_mask = (k_cls == c)
+        if not np.any(cls_mask):
+            continue
+        cx1, cy1, cx2, cy2 = x1[cls_mask], y1[cls_mask], x2[cls_mask], y2[cls_mask]
+        cscores = k_scores[cls_mask]
+        order = np.argsort(-cscores)
+        areas = np.maximum(0.0, cx2 - cx1) * np.maximum(0.0, cy2 - cy1)
+
+        while order.size > 0:
+            i = int(order[0])
+            all_dets.append((c, float(cscores[i]), float(cx1[i]), float(cy1[i]), float(cx2[i]), float(cy2[i])))
+            if order.size == 1:
+                break
+            rest = order[1:]
+            xx1 = np.maximum(cx1[i], cx1[rest])
+            yy1 = np.maximum(cy1[i], cy1[rest])
+            xx2 = np.minimum(cx2[i], cx2[rest])
+            yy2 = np.minimum(cy2[i], cy2[rest])
+            inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+            union = areas[i] + areas[rest] - inter
+            iou_vals = np.where(union > 1e-6, inter / union, 0.0)
+            order = rest[iou_vals <= IOU_THRES]
+
+    return all_dets
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="Python YOLOv5-Lite Benchmark")
@@ -108,6 +198,7 @@ def main():
     parser.add_argument("--threads", type=int, default=2, help="Intra-op threads")
     parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations")
     parser.add_argument("--save-csv", type=str, default="output/python_benchmark_results.csv", help="CSV output")
+    parser.add_argument("--post-mode", type=str, choices=["loop", "numpy"], default="numpy", help="Postprocess mode")
     args = parser.parse_args()
 
     opts = ort.SessionOptions()
@@ -160,7 +251,9 @@ def main():
         t2 = time.perf_counter()
 
         # Postprocess
-        dets = postprocess(raw_out, scale, offset, img_bgr.shape)
+        dets = (postprocess_numpy if args.post_mode == "numpy" else postprocess_loop)(
+            raw_out, scale, offset, img_bgr.shape
+        )
         t3 = time.perf_counter()
 
         total_read_ms += (tr1 - tr0) * 1000.0

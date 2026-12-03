@@ -82,6 +82,7 @@ struct DetectorConfig {
     bool swap_rb = true;              // true for YOLOv8 (RGB); false for YOLOv5-Lite MNN (BGR)
     bool class_agnostic_nms = false;  // false: per-class NMS; true: global NMS
     std::vector<float> class_conf_thresholds;
+    bool mnn_low_precision = false;
 };
 
 }  // namespace steel

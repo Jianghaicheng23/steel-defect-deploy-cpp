@@ -12,3 +12,7 @@ data/neu_det_sample60/
 build_debug/
 third_party/
 __pycache__/
+.cache/
+.clangd
+compile_commands.json
+

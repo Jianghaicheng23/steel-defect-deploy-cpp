@@ -54,7 +54,9 @@ MnnYoloV5LiteDetector::MnnYoloV5LiteDetector(const DetectorConfig& config)
     }
 
     MNN::BackendConfig backend_cfg;
-    backend_cfg.precision = MNN::BackendConfig::Precision_Low;
+    backend_cfg.precision = config_.mnn_low_precision
+                                ? MNN::BackendConfig::Precision_Low
+                                : MNN::BackendConfig::Precision_Normal;
 
     MNN::ScheduleConfig sched_cfg;
     sched_cfg.type = MNN_FORWARD_CPU;
@@ -131,6 +133,7 @@ void MnnYoloV5LiteDetector::print_model_info() const {
               << ", iou=" << config_.iou_threshold
               << ", swap_rb=" << (config_.swap_rb ? "true" : "false")
               << ", per_cls_thresh=" << (config_.class_conf_thresholds.empty() ? "false" : "true")
+              << ", mnn_precision=" << (config_.mnn_low_precision ? "low" : "normal")
               << "\n";
 }
 

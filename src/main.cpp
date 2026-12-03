@@ -66,6 +66,7 @@ struct CliOptions {
     std::string csv_path;
     int max_frames = 0;
     bool use_v5_class_thresh = false;
+    bool mnn_low_precision = false;
     bool verbose = false;
     bool show_help = false;
 };
@@ -91,6 +92,7 @@ void print_usage(const char* prog) {
         << "  --save-images <0|1>       Save annotated output images (default: 1)\n"
         << "  --csv <path>              Export summary statistics to CSV file\n"
         << "  --max-frames <int>        Limit number of frames processed, 0=unlimited (default: 0)\n"
+        << "  --mnn-precision <normal|low> MNN precision mode (default: normal)\n"
         << "  --use-v5-class-thresh     Enable NEU-DET per-class thresholds from my_detect_mnn.py\n"
         << "  --verbose                 Print per-frame detections\n"
         << "  -h, --help                Show this help message\n";
@@ -157,6 +159,15 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.max_frames = std::stoi(need_value(i++, arg));
         } else if (arg == "--use-v5-class-thresh") {
             opts.use_v5_class_thresh = true;
+        } else if (arg == "--mnn-precision") {
+            const std::string prec = need_value(i++, arg);
+            if (prec == "normal") {
+                opts.mnn_low_precision = false;
+            } else if (prec == "low") {
+                opts.mnn_low_precision = true;
+            } else {
+                throw std::invalid_argument("--mnn-precision must be 'normal' or 'low'");
+            }
         } else if (arg == "--verbose") {
             opts.verbose = true;
         } else {
@@ -423,6 +434,7 @@ int main(int argc, char** argv) {
         cfg.conf_threshold = opts.conf_threshold;
         cfg.iou_threshold = opts.iou_threshold;
         cfg.num_threads = opts.num_threads;
+        cfg.mnn_low_precision = opts.mnn_low_precision;
 
         std::unique_ptr<steel::IDetector> detector =
             create_detector(opts.backend, cfg, opts.use_v5_class_thresh);
