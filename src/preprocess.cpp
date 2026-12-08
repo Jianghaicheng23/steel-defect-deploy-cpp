@@ -20,13 +20,14 @@ LetterBoxInfo letterbox(const cv::Mat& src,
     }
 
     cv::Mat bgr;
-    if (src.channels() == 1) {
+    if (src.channels() == 1) {  // 单通道灰度图扩展为三通道 BGR，统一后续输入格式
         cv::cvtColor(src, bgr, cv::COLOR_GRAY2BGR);
-    } else if (src.channels() == 4) {
+    } else if (src.channels() == 4) {  // 四通道 BGRA 图去掉 Alpha 通道，转换为 BGR
         cv::cvtColor(src, bgr, cv::COLOR_BGRA2BGR);
-    } else if (src.channels() == 3) {
+    } else if (src.channels() == 3) {  // 已是三通道 BGR，直接复用
         bgr = src;
     } else {
+        // 仅支持灰度、BGR 或 BGRA 输入
         throw std::invalid_argument("Unsupported channel count in letterbox()");
     }
 

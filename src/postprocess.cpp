@@ -37,6 +37,7 @@ std::vector<Detection> nms(std::vector<Detection> candidates,
         return {};
     }
 
+    // 按置信度从高到低排序，NMS 优先保留高分检测框。
     std::sort(candidates.begin(), candidates.end(),
               [](const Detection& lhs, const Detection& rhs) {
                   return lhs.score > rhs.score;

@@ -9,9 +9,9 @@
 
 namespace steel {
 
-enum class OverflowPolicy {
-    kBlock,       // Block producer until space is available or queue is closed
-    kDropOldest   // Drop oldest queued item when full (prevents OOM & latency buildup)
+enum class OverflowPolicy {//溢出策略
+    kBlock,       // Block producer until space is available or queue is closed阻塞生产者
+    kDropOldest   // Drop oldest queued item when full (prevents OOM & latency buildup)丢弃最旧帧
 };
 
 /**
@@ -47,14 +47,17 @@ public:
             return false;
         }
 
-        if (policy_ == OverflowPolicy::kBlock) {
+        if (policy_ == OverflowPolicy::kBlock) 
+        {//阻塞策略
             cv_not_full_.wait(lock, [this]() {
                 return closed_ || queue_.size() < capacity_;
             });
             if (closed_) {
                 return false;
             }
-        } else {
+        }
+        else
+        {//丢弃旧帧策略
             if (queue_.size() >= capacity_) {
                 queue_.pop();
                 ++dropped_count_;

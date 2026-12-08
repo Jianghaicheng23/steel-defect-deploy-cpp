@@ -39,32 +39,49 @@ void handle_sigint(int /*signum*/) {
     g_stop_requested.store(true, std::memory_order_relaxed);
 }
 
+// 输入源类型枚举：标识程序当前使用的输入来源。
 enum class InputKind {
-    kNone,
-    kSingleImage,
-    kDirectory,
-    kVideoFile,
-    kCamera
+    kNone,        // 尚未指定或无法识别输入源。
+    kSingleImage, // 单张图片。
+    kDirectory,   // 包含多张图片的目录。
+    kVideoFile,   // 视频文件。
+    kCamera       // 摄像头设备。
 };
 
+// CLI命令行解析得到的运行配置，供后续输入选择、检测器初始化和推理流程使用。
 struct CliOptions {
+    // 模型与输入源：按实际输入类型使用 input_path、video_path 或 camera_index。
     std::string model_path;
     std::string input_path;
     std::string video_path;
     int camera_index = -1;
+
+    // 输出目录及推理后端名称，由参数解析阶段写入并在初始化时读取。
     std::string output_dir = "./output";
     std::string backend = "ort_v8";
-    std::string mode;  // empty = auto (sync for single image, async for batch/video/camera)
+
+    // 执行模式；空字符串表示自动选择（单张图片同步，其余输入通常异步）。
+    std::string mode;  
+    // empty = auto (sync for single image, async for batch/video/camera)
+
+    // 检测阈值与性能配置：预热和基准运行次数用于推理前预热及计时。
     float conf_threshold = 0.25f;
     float iou_threshold = 0.45f;
     int num_threads = 4;
-    int warmup_runs = 3;
+    int warmup_runs = 3;//预热次数
     int benchmark_runs = 1;
+
+    // 异步队列配置：容量限制待处理任务数；队列满时按策略阻塞或丢弃旧任务。
     size_t queue_capacity = 8;
     steel::OverflowPolicy overflow_policy = steel::OverflowPolicy::kBlock;
+    //默认使用阻塞策略
+
+    // 输出与处理范围：可选保存标注图、导出 CSV，并限制视频帧数（0 表示不限）。
     bool save_images = true;
     std::string csv_path;
     int max_frames = 0;
+
+    // 模型/后端选项及命令行行为开关。
     bool use_v5_class_thresh = false;
     bool mnn_low_precision = false;
     bool verbose = false;
@@ -293,15 +310,19 @@ std::vector<fs::path> collect_images(const fs::path& input_path) {
 std::unique_ptr<steel::IFrameSource> make_source(InputKind kind,
                                                  const std::vector<fs::path>& images,
                                                  const CliOptions& opts) {
+    // 将 CLI 输入类型适配为统一帧源，后续流水线无需区分图片、视频或摄像头。
+    // 图片路径由上游收集后传入；视频路径/摄像头索引取自 opts。
     if (kind == InputKind::kSingleImage || kind == InputKind::kDirectory) {
         return std::make_unique<steel::ImageListSource>(images, opts.max_frames);
-    }
+    }//从图片中逐张读取图像，智能指针：在堆上创建ImageListSource对象，返回unique_ptr管理对象，将对象所有权交给调用方
     if (kind == InputKind::kVideoFile) {
         return std::make_unique<steel::VideoCaptureSource>(opts.video_path, opts.max_frames);
     }
     if (kind == InputKind::kCamera) {
         return std::make_unique<steel::VideoCaptureSource>(opts.camera_index, opts.max_frames);
     }
+    // max_frames 统一限制各来源的帧数；unique_ptr 将来源所有权交给调用方。
+    // 此处仅构造来源，不涉及并发；无效 kind 显式报错，避免后续取帧时才失败。
     throw std::runtime_error("No valid input source configured");
 }
 
@@ -435,12 +456,13 @@ int main(int argc, char** argv) {
         cfg.iou_threshold = opts.iou_threshold;
         cfg.num_threads = opts.num_threads;
         cfg.mnn_low_precision = opts.mnn_low_precision;
-
+        //读取命令行输入的各个数据
         std::unique_ptr<steel::IDetector> detector =
             create_detector(opts.backend, cfg, opts.use_v5_class_thresh);
         detector->print_model_info();
+        //可复用拔插的使用v5模型，后续可直接更换，无需重新调整输出输出大小
 
-        InputKind kind = InputKind::kNone;
+        InputKind kind = InputKind::kNone;//输出类别模式选择-照片-视频-摄像头-
         std::vector<fs::path> images;
         if (!opts.input_path.empty()) {
             images = collect_images(opts.input_path);
@@ -461,15 +483,16 @@ int main(int argc, char** argv) {
             mode = (kind == InputKind::kSingleImage) ? "sync" : "async";
         }
 
-        if (opts.warmup_runs > 0) {
+        if (opts.warmup_runs > 0) {//推理预热
             cv::Mat warmup_img;
             if (!images.empty()) {
-                warmup_img = cv::imread(images.front().string(), cv::IMREAD_COLOR);
+                warmup_img = cv::imread(images.front().string(), cv::IMREAD_COLOR);//IMREAD_COLOR彩色读取
                 if (warmup_img.empty()) {
                     throw std::runtime_error("Failed to read warmup image: " +
                                              images.front().string());
                 }
-            } else {
+            } else 
+            {
                 warmup_img = cv::Mat(200, 200, CV_8UC3, cv::Scalar(114, 114, 114));
             }
             for (int w = 0; w < opts.warmup_runs; ++w) {
@@ -490,7 +513,7 @@ int main(int argc, char** argv) {
         pipe_cfg.csv_report_path = opts.csv_path;
         pipe_cfg.verbose = opts.verbose;
 
-        if (mode == "sync") {
+        if (mode == "sync") {//同步
             auto src = make_source(kind, images, opts);
             steel::PipelineStats stats =
                 steel::run_sync_pipeline(*detector, *src, pipe_cfg, &g_stop_requested);
