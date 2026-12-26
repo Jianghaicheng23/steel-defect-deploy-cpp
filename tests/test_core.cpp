@@ -4,7 +4,9 @@
 #include <cmath>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -20,6 +22,7 @@
 #include "bounded_safe_queue.hpp"
 #include "detector.hpp"
 #include "frame_source.hpp"
+#include "metrics_collector.hpp"
 #include "postprocess.hpp"
 #include "preprocess.hpp"
 #include "signal_handler.hpp"
@@ -453,6 +456,123 @@ void test_async_pipeline_mock_detector_and_signal_stop() {
     }
 }
 
+void test_latency_ring_buffer_percentiles() {
+    steel::LatencyRingBuffer empty_buf(8);
+    const auto ep = empty_buf.compute_percentiles();
+    TEST_CHECK(ep.p50_ms == 0.0 && ep.p95_ms == 0.0 && ep.p99_ms == 0.0);
+
+    steel::LatencyRingBuffer small_buf(4);
+    small_buf.push(12.5);
+    const auto sp = small_buf.compute_percentiles();
+    TEST_CHECK(sp.p50_ms == 12.5 && sp.p95_ms == 12.5 && sp.p99_ms == 12.5);
+
+    // Invalid NaN / negative values clamp safely to 0.0.
+    steel::LatencyRingBuffer sanitize_buf(4);
+    sanitize_buf.push(std::numeric_limits<double>::quiet_NaN());
+    sanitize_buf.push(-5.0);
+    const auto zp = sanitize_buf.compute_percentiles();
+    TEST_CHECK(zp.p50_ms == 0.0 && zp.p95_ms == 0.0 && zp.p99_ms == 0.0);
+
+    // Push 10,000 samples into capacity-512 ring buffer -> active window is [9489..10000].
+    steel::LatencyRingBuffer ring(512);
+    for (int i = 1; i <= 10000; ++i) {
+        ring.push(static_cast<double>(i));
+    }
+    TEST_CHECK(ring.size() == 512);
+    TEST_CHECK(ring.capacity() == 512);
+    const auto p = ring.compute_percentiles();
+    TEST_CHECK(std::fabs(p.p50_ms - 9744.0) < 1e-6);
+    TEST_CHECK(std::fabs(p.p95_ms - 9975.0) < 1e-6);
+    TEST_CHECK(std::fabs(p.p99_ms - 9995.0) < 1e-6);
+}
+
+void test_system_sampler_and_metrics_csv() {
+    namespace fs = std::filesystem;
+
+    // 1. /proc/stat parser must use ONLY first 8 columns (ignore guest & guest_nice).
+    uint64_t total = 0;
+    uint64_t idle = 0;
+    const std::string stat_line = "cpu  100 10 20 300 40 5 6 7 999999 888888";
+    TEST_CHECK(steel::SystemSampler::parse_proc_stat_first8(stat_line, total, idle));
+    TEST_CHECK(total == 488);
+    TEST_CHECK(idle == 340);
+    TEST_CHECK(!steel::SystemSampler::parse_proc_stat_first8("cpu0 1 2 3 4 5 6 7 8", total, idle));
+    TEST_CHECK(!steel::SystemSampler::parse_proc_stat_first8("cpu  1 2 3 4", total, idle));
+
+    // 2. /proc/self/stat parser must handle spaces and nested parentheses inside comm.
+    uint64_t proc_ticks = 0;
+    const std::string self_stat =
+        "42 (steel (test) app) R 1 2 3 4 5 6 7 8 9 10 123 456 0 0";
+    TEST_CHECK(steel::SystemSampler::parse_proc_self_stat_ticks(self_stat, proc_ticks));
+    TEST_CHECK(proc_ticks == 579);
+    TEST_CHECK(!steel::SystemSampler::parse_proc_self_stat_ticks("42 invalid line", proc_ticks));
+
+    // 3. Live sampler sanity checks (WSL2 lacks thermal zone -> returns -1.0).
+    steel::SystemSampler sampler;
+    (void)sampler.sample();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    const steel::SystemSample live = sampler.sample();
+    TEST_CHECK(live.rss_mb > 0.0);
+    TEST_CHECK(live.peak_rss_mb >= live.rss_mb);
+    TEST_CHECK(live.proc_cpu_pct >= 0.0);
+    TEST_CHECK(live.sys_cpu_pct >= 0.0 && live.sys_cpu_pct <= 100.0);
+    TEST_CHECK(live.soc_temp_c == -1.0 || live.soc_temp_c > -50.0);
+
+    // 4. MetricsAggregator + append_metrics_csv writes header + 2 rows cleanly.
+    const fs::path csv_path =
+        fs::temp_directory_path() / ("steel_test_metrics_" + std::to_string(::getpid()) + ".csv");
+    struct FileCleanup {
+        fs::path path;
+        ~FileCleanup() {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    } cleanup{csv_path};
+    std::error_code ec;
+    fs::remove(csv_path, ec);
+
+    steel::MetricsAggregator agg(16);
+    agg.record_frame(10.0, 2);
+    agg.record_frame(20.0, 1);
+    bool header_written = false;
+    const auto s1 = agg.make_snapshot(live, 1, 2, 3);
+    TEST_CHECK(s1.total_frames == 2 && s1.total_defects == 3);
+    TEST_CHECK(steel::append_metrics_csv(csv_path.string(), s1, header_written));
+    agg.record_frame(30.0, 0);
+    const auto s2 = agg.make_snapshot(live, 1, 2, 3);
+    TEST_CHECK(steel::append_metrics_csv(csv_path.string(), s2, header_written));
+
+    {
+        std::ifstream ifs(csv_path);
+        std::string line;
+        int line_count = 0;
+        while (std::getline(ifs, line)) {
+            if (!line.empty()) {
+                ++line_count;
+            }
+        }
+        TEST_CHECK(line_count == 3);
+    }
+
+    // 5. Pipeline populates percentiles, peak RSS, and emits final metrics CSV row.
+    fs::remove(csv_path, ec);
+    steel::PipelineConfig cfg;
+    cfg.queue_capacity = 4;
+    cfg.save_images = false;
+    cfg.metrics_interval_ms = 5000;
+    cfg.metrics_csv_path = csv_path.string();
+
+    MockDetector det(1, -1);
+    SyntheticFrameSource src(10);
+    const auto p_stats = steel::run_async_pipeline(det, src, cfg);
+    TEST_CHECK(p_stats.processed_frames == 10);
+    TEST_CHECK(p_stats.p50_total_ms > 0.0);
+    TEST_CHECK(p_stats.p95_total_ms >= p_stats.p50_total_ms);
+    TEST_CHECK(p_stats.p99_total_ms >= p_stats.p95_total_ms);
+    TEST_CHECK(p_stats.peak_rss_mb > 0.0);
+    TEST_CHECK(fs::exists(csv_path) && fs::file_size(csv_path) > 0);
+}
+
 }  // namespace
 
 int main() {
@@ -472,6 +592,8 @@ int main() {
         {"test_frame_source_loop_and_max_frames", test_frame_source_loop_and_max_frames},
         {"test_async_pipeline_mock_detector_and_signal_stop",
          test_async_pipeline_mock_detector_and_signal_stop},
+        {"test_latency_ring_buffer_percentiles", test_latency_ring_buffer_percentiles},
+        {"test_system_sampler_and_metrics_csv", test_system_sampler_and_metrics_csv},
     };
 
     const int total = static_cast<int>(sizeof(tests) / sizeof(tests[0]));

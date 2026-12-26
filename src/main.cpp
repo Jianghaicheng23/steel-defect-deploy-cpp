@@ -76,6 +76,8 @@ struct CliOptions {
     std::string csv_path;
     int max_frames = 0;
     bool loop = false;
+    int metrics_interval_ms = 2000;
+    std::string metrics_csv_path;
 
     // 模型/后端选项及命令行行为开关。
     bool use_v5_class_thresh = false;
@@ -106,6 +108,8 @@ void print_usage(const char* prog) {
         << "  --csv <path>              Export summary statistics to CSV file\n"
         << "  --max-frames <int>        Limit number of frames processed, 0=unlimited (default: 0)\n"
         << "  --loop                    Loop image directory or video file until stop signal\n"
+        << "  --metrics-interval-ms <int> Periodic runtime metrics interval >= 500 ms (default: 2000)\n"
+        << "  --metrics-csv <path>      Append periodic runtime metrics snapshots to CSV\n"
         << "  --mnn-precision <normal|low> MNN precision mode (default: normal)\n"
         << "  --use-v5-class-thresh     Enable NEU-DET per-class thresholds from my_detect_mnn.py\n"
         << "  --verbose                 Print per-frame detections\n"
@@ -175,6 +179,14 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.max_frames = std::stoi(need_value(i++, arg));
         } else if (arg == "--loop") {
             opts.loop = true;
+        } else if (arg == "--metrics-interval-ms") {
+            const int interval = std::stoi(need_value(i++, arg));
+            if (interval < 500) {
+                throw std::invalid_argument("--metrics-interval-ms must be >= 500");
+            }
+            opts.metrics_interval_ms = interval;
+        } else if (arg == "--metrics-csv") {
+            opts.metrics_csv_path = need_value(i++, arg);
         } else if (arg == "--use-v5-class-thresh") {
             opts.use_v5_class_thresh = true;
         } else if (arg == "--mnn-precision") {
@@ -207,8 +219,9 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
         throw std::invalid_argument("--mode must be one of: sync, async, compare");
     }
     if (opts.warmup_runs < 0 || opts.benchmark_runs <= 0 ||
-        opts.num_threads <= 0 || opts.max_frames < 0) {
-        throw std::invalid_argument("Invalid numeric option (--warmup >= 0, --runs/--threads > 0, --max-frames >= 0)");
+        opts.num_threads <= 0 || opts.max_frames < 0 || opts.metrics_interval_ms < 500) {
+        throw std::invalid_argument(
+            "Invalid numeric option (--warmup >= 0, --runs/--threads > 0, --max-frames >= 0, --metrics-interval-ms >= 500)");
     }
     return true;
 }
@@ -338,7 +351,11 @@ void print_pipeline_stats(const std::string& title, const steel::PipelineStats& 
               << " ms | prep=" << s.avg_preprocess_ms
               << " ms | infer=" << s.avg_infer_ms
               << " ms | post=" << s.avg_postprocess_ms
-              << " ms | draw+save=" << s.avg_draw_save_ms << " ms\n";
+              << " ms | draw+save=" << s.avg_draw_save_ms << " ms\n"
+              << "  Latency Pct : P50=" << s.p50_total_ms
+              << " ms | P95=" << s.p95_total_ms
+              << " ms | P99=" << s.p99_total_ms
+              << " ms | Peak RSS=" << s.peak_rss_mb << " MB\n";
 
     std::cout << "  Class Counts: ";
     int total_defects = 0;
@@ -519,6 +536,9 @@ int main(int argc, char** argv) {
         pipe_cfg.output_dir = opts.output_dir;
         pipe_cfg.csv_report_path = opts.csv_path;
         pipe_cfg.verbose = opts.verbose;
+        pipe_cfg.metrics_interval_ms = opts.metrics_interval_ms;
+        pipe_cfg.metrics_csv_path = opts.metrics_csv_path;
+        pipe_cfg.loop_source = opts.loop;
 
         if (mode == "sync") {//同步
             auto src = make_source(kind, images, opts);

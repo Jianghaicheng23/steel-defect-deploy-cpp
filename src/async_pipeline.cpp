@@ -11,6 +11,7 @@
 #include <thread>
 #include <utility>
 
+#include "metrics_collector.hpp"
 #include "postprocess.hpp"
 #include "signal_handler.hpp"
 
@@ -166,6 +167,13 @@ PipelineStats run_sync_pipeline(IDetector& detector,
     PipelineStats stats;
     stats.class_counts.fill(0);
 
+    MetricsAggregator metrics_agg(512);
+    SystemSampler sampler;
+    (void)sampler.sample();  // Prime CPU baseline (single owner in sync loop).
+    auto last_metrics_tp = Clock::now();
+    bool metrics_header_written = false;
+    size_t snapshots_emitted = 0;
+
     double sum_read = 0.0;
     double sum_prep = 0.0;
     double sum_infer = 0.0;
@@ -210,20 +218,52 @@ PipelineStats run_sync_pipeline(IDetector& detector,
             log_frame_detections(pkt.name, dets);
         }
 
+        int frame_defects = 0;
         for (int c = 0; c < kNumClasses; ++c) {
             stats.class_counts[c] += frame_counts[c];
+            frame_defects += frame_counts[c];
         }
         stats.processed_frames += 1;
 
+        const double prep_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double infer_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        const double post_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+        const double draw_save_ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
+
         sum_read += pkt.read_ms;
-        sum_prep += std::chrono::duration<double, std::milli>(t1 - t0).count();
-        sum_infer += std::chrono::duration<double, std::milli>(t2 - t1).count();
-        sum_post += std::chrono::duration<double, std::milli>(t3 - t2).count();
-        sum_draw_save += std::chrono::duration<double, std::milli>(t4 - t3).count();
+        sum_prep += prep_ms;
+        sum_infer += infer_ms;
+        sum_post += post_ms;
+        sum_draw_save += draw_save_ms;
+
+        metrics_agg.record_frame(pkt.read_ms + prep_ms + infer_ms + post_ms + draw_save_ms,
+                                 frame_defects);
+        if (cfg.metrics_interval_ms > 0 &&
+            (t4 - last_metrics_tp) >= std::chrono::milliseconds(cfg.metrics_interval_ms)) {
+            const SystemSample sys = sampler.sample();
+            const MetricsSnapshot snap = metrics_agg.make_snapshot(sys, 0, 0, 0);
+            print_metrics_snapshot(snap);
+            if (!cfg.metrics_csv_path.empty()) {
+                (void)append_metrics_csv(cfg.metrics_csv_path, snap, metrics_header_written);
+            }
+            last_metrics_tp = t4;
+            ++snapshots_emitted;
+        }
     }
 
     const auto wall_end = Clock::now();
+    const SystemSample end_sys = sampler.sample();
+    const LatencyPercentiles pct = metrics_agg.percentiles();
     stats.wall_clock_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
+    stats.p50_total_ms = pct.p50_ms;
+    stats.p95_total_ms = pct.p95_ms;
+    stats.p99_total_ms = pct.p99_ms;
+    stats.peak_rss_mb = end_sys.peak_rss_mb;
+    stats.dropped_telemetry = 0;
+    if (!cfg.metrics_csv_path.empty() && stats.processed_frames > 0 && snapshots_emitted == 0) {
+        const MetricsSnapshot final_snap = metrics_agg.make_snapshot(end_sys, 0, 0, 0);
+        (void)append_metrics_csv(cfg.metrics_csv_path, final_snap, metrics_header_written);
+    }
     finalize_averages(stats, sum_read, sum_prep, sum_infer, sum_post, sum_draw_save);
     return stats;
 }
@@ -248,6 +288,12 @@ PipelineStats run_async_pipeline(IDetector& detector,
 
     PipelineStats stats;
     stats.class_counts.fill(0);
+
+    MetricsAggregator metrics_agg(512);
+    SystemSampler sampler;
+    (void)sampler.sample();  // Prime CPU baseline before spawning t3_post.
+    bool metrics_header_written = false;
+    size_t snapshots_emitted = 0;
 
     double sum_read = 0.0;
     double sum_prep = 0.0;
@@ -335,6 +381,8 @@ PipelineStats run_async_pipeline(IDetector& detector,
         // Stage 3: Decode + NMS + draw + disk I/O + statistics
         t3_post = std::thread([&]() {
             try {
+                // Non-telemetry single sampler owner: only t3_post samples /proc while threads run.
+                auto last_metrics_tp = Clock::now();
                 InferTask task;
                 while (!abort_flag.load(std::memory_order_acquire) &&
                        q_infer_to_post.pop(task)) {
@@ -365,16 +413,42 @@ PipelineStats run_async_pipeline(IDetector& detector,
                         log_frame_detections(task.name, dets);
                     }
 
+                    int frame_defects = 0;
                     for (int c = 0; c < kNumClasses; ++c) {
                         stats.class_counts[c] += frame_counts[c];
+                        frame_defects += frame_counts[c];
                     }
                     stats.processed_frames += 1;
+
+                    const double post_ms =
+                        std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    const double draw_save_ms =
+                        std::chrono::duration<double, std::milli>(t2 - t1).count();
 
                     sum_read += task.read_ms;
                     sum_prep += task.prep_ms;
                     sum_infer += task.infer_ms;
-                    sum_post += std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    sum_draw_save += std::chrono::duration<double, std::milli>(t2 - t1).count();
+                    sum_post += post_ms;
+                    sum_draw_save += draw_save_ms;
+
+                    metrics_agg.record_frame(
+                        task.read_ms + task.prep_ms + task.infer_ms + post_ms + draw_save_ms,
+                        frame_defects);
+                    if (cfg.metrics_interval_ms > 0 &&
+                        (t2 - last_metrics_tp) >=
+                            std::chrono::milliseconds(cfg.metrics_interval_ms)) {
+                        const SystemSample sys = sampler.sample();
+                        const MetricsSnapshot snap = metrics_agg.make_snapshot(
+                            sys, q_prep_to_infer.dropped_count(),
+                            q_infer_to_post.dropped_count(), 0);
+                        print_metrics_snapshot(snap);
+                        if (!cfg.metrics_csv_path.empty()) {
+                            (void)append_metrics_csv(cfg.metrics_csv_path, snap,
+                                                     metrics_header_written);
+                        }
+                        last_metrics_tp = t2;
+                        ++snapshots_emitted;
+                    }
                 }
             } catch (...) {
                 exc_t3 = std::current_exception();
@@ -396,9 +470,21 @@ PipelineStats run_async_pipeline(IDetector& detector,
     }
 
     const auto wall_end = Clock::now();
+    const SystemSample end_sys = sampler.sample();
+    const LatencyPercentiles pct = metrics_agg.percentiles();
     stats.wall_clock_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
     stats.dropped_stage1 = q_prep_to_infer.dropped_count();
     stats.dropped_stage2 = q_infer_to_post.dropped_count();
+    stats.dropped_telemetry = 0;
+    stats.p50_total_ms = pct.p50_ms;
+    stats.p95_total_ms = pct.p95_ms;
+    stats.p99_total_ms = pct.p99_ms;
+    stats.peak_rss_mb = end_sys.peak_rss_mb;
+    if (!cfg.metrics_csv_path.empty() && stats.processed_frames > 0 && snapshots_emitted == 0) {
+        const MetricsSnapshot final_snap = metrics_agg.make_snapshot(
+            end_sys, stats.dropped_stage1, stats.dropped_stage2, stats.dropped_telemetry);
+        (void)append_metrics_csv(cfg.metrics_csv_path, final_snap, metrics_header_written);
+    }
     finalize_averages(stats, sum_read, sum_prep, sum_infer, sum_post, sum_draw_save);
     return stats;
 }

@@ -25,6 +25,9 @@ struct PipelineConfig {
     std::string output_dir = "./output";
     std::string csv_report_path;
     bool verbose = false;
+    int metrics_interval_ms = 2000;
+    std::string metrics_csv_path;
+    bool loop_source = false;
 };
 
 // 一次流水线运行的统计结果。可默认构造，成员提供各阶段耗时、丢帧数和类别计数。
@@ -33,12 +36,17 @@ struct PipelineStats {
     int processed_frames = 0;
     size_t dropped_stage1 = 0;
     size_t dropped_stage2 = 0;
+    size_t dropped_telemetry = 0;
     double wall_clock_ms = 0.0;
     double avg_read_ms = 0.0;
     double avg_preprocess_ms = 0.0;
     double avg_infer_ms = 0.0;
     double avg_postprocess_ms = 0.0;
     double avg_draw_save_ms = 0.0;
+    double p50_total_ms = 0.0;
+    double p95_total_ms = 0.0;
+    double p99_total_ms = 0.0;
+    double peak_rss_mb = 0.0;
     std::array<int, kNumClasses> class_counts{};
 
     // 返回处理帧率（帧/秒）；总耗时或已处理帧数无效时返回 0。

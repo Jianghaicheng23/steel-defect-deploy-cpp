@@ -52,6 +52,7 @@ endif()
 
 set(STEEL_CORE_SOURCES
     src/signal_handler.cpp
+    src/metrics_collector.cpp
     src/preprocess.cpp
     src/postprocess.cpp
     src/yolov5_lite_decoder.cpp
