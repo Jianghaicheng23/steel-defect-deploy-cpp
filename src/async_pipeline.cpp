@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "postprocess.hpp"
+#include "signal_handler.hpp"
 
 namespace fs = std::filesystem;
 
@@ -56,10 +57,13 @@ private:
 
 bool stop_requested(const std::atomic<bool>& abort_flag,
                     const std::atomic<bool>* external_stop) {
-    if (abort_flag.load(std::memory_order_relaxed)) {
+    if (abort_flag.load(std::memory_order_acquire)) {
         return true;
     }
-    return external_stop != nullptr && external_stop->load(std::memory_order_relaxed);
+    if (steel::is_stop_requested()) {
+        return true;
+    }
+    return external_stop != nullptr && external_stop->load(std::memory_order_acquire);
 }
 
 void log_frame_detections(const std::string& name, const std::vector<Detection>& dets) {
@@ -171,7 +175,8 @@ PipelineStats run_sync_pipeline(IDetector& detector,
     const auto wall_start = Clock::now();
 
     FramePacket pkt;
-    while (external_stop == nullptr || !external_stop->load(std::memory_order_relaxed)) {
+    while (!steel::is_stop_requested() &&
+           (external_stop == nullptr || !external_stop->load(std::memory_order_acquire))) {
         if (!source.next(pkt)) {
             break;
         }
@@ -287,7 +292,8 @@ PipelineStats run_async_pipeline(IDetector& detector,
                 }
             } catch (...) {
                 exc_t1 = std::current_exception();
-                abort_flag.store(true, std::memory_order_relaxed);
+                abort_flag.store(true, std::memory_order_release);
+                q_prep_to_infer.close();
                 q_infer_to_post.close();
             }
             q_prep_to_infer.close();
@@ -297,7 +303,7 @@ PipelineStats run_async_pipeline(IDetector& detector,
         t2_infer = std::thread([&]() {
             try {
                 PrepTask in_task;
-                while (!abort_flag.load(std::memory_order_relaxed) &&
+                while (!abort_flag.load(std::memory_order_acquire) &&
                        q_prep_to_infer.pop(in_task)) {
                     const auto t0 = Clock::now();
                     RawOutput raw = detector.run_raw(in_task.prep.blob);
@@ -319,8 +325,9 @@ PipelineStats run_async_pipeline(IDetector& detector,
                 }
             } catch (...) {
                 exc_t2 = std::current_exception();
-                abort_flag.store(true, std::memory_order_relaxed);
+                abort_flag.store(true, std::memory_order_release);
                 q_prep_to_infer.close();
+                q_infer_to_post.close();
             }
             q_infer_to_post.close();
         });
@@ -329,7 +336,7 @@ PipelineStats run_async_pipeline(IDetector& detector,
         t3_post = std::thread([&]() {
             try {
                 InferTask task;
-                while (!abort_flag.load(std::memory_order_relaxed) &&
+                while (!abort_flag.load(std::memory_order_acquire) &&
                        q_infer_to_post.pop(task)) {
                     const auto t0 = Clock::now();
                     std::vector<Detection> dets =
@@ -371,7 +378,7 @@ PipelineStats run_async_pipeline(IDetector& detector,
                 }
             } catch (...) {
                 exc_t3 = std::current_exception();
-                abort_flag.store(true, std::memory_order_relaxed);
+                abort_flag.store(true, std::memory_order_release);
                 q_prep_to_infer.close();
                 q_infer_to_post.close();
             }

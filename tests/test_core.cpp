@@ -1,18 +1,28 @@
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <csignal>
+#include <filesystem>
 #include <iostream>
 #include <numeric>
 #include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
+#include <poll.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
+#include "async_pipeline.hpp"
 #include "bounded_safe_queue.hpp"
+#include "detector.hpp"
+#include "frame_source.hpp"
 #include "postprocess.hpp"
 #include "preprocess.hpp"
+#include "signal_handler.hpp"
 #include "types.hpp"
 #include "yolov5_lite_decoder.hpp"
 
@@ -232,6 +242,217 @@ void test_yolov5_lite_decoder_math() {
     TEST_CHECK(std::fabs(dets[1].y2 - (59.0f / 1.6f)) < 1e-2f);
 }
 
+struct SignalResetGuard {
+    SignalResetGuard() { steel::reset_stop_for_test(); }
+    ~SignalResetGuard() { steel::reset_stop_for_test(); }
+};
+
+void test_signal_handler_and_eventfd() {
+    steel::install_signal_handlers();
+    SignalResetGuard guard;
+
+    const int efd = steel::signal_event_fd();
+    TEST_CHECK(efd >= 0);
+    TEST_CHECK(!steel::is_stop_requested());
+    TEST_CHECK(steel::received_signal() == 0);
+
+    struct pollfd pfd{};
+    pfd.fd = efd;
+    pfd.events = POLLIN;
+    TEST_CHECK(::poll(&pfd, 1, 0) == 0);
+
+    TEST_CHECK(std::raise(SIGTERM) == 0);
+    TEST_CHECK(steel::is_stop_requested());
+    TEST_CHECK(steel::received_signal() == SIGTERM);
+
+    pfd.revents = 0;
+    TEST_CHECK(::poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN) != 0);
+    // Must remain readable without draining (level-triggered).
+    pfd.revents = 0;
+    TEST_CHECK(::poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLIN) != 0);
+
+    steel::reset_stop_for_test();
+    TEST_CHECK(!steel::is_stop_requested());
+    TEST_CHECK(steel::received_signal() == 0);
+    pfd.revents = 0;
+    TEST_CHECK(::poll(&pfd, 1, 0) == 0);
+}
+
+void test_frame_source_loop_and_max_frames() {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir =
+        fs::temp_directory_path() / ("steel_test_loop_" + std::to_string(::getpid()));
+    struct DirCleanup {
+        fs::path dir;
+        ~DirCleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{tmp_dir};
+
+    fs::create_directories(tmp_dir);
+    const fs::path path_a = tmp_dir / "a.png";
+    const fs::path path_b = tmp_dir / "b.png";
+    const cv::Mat tiny(32, 32, CV_8UC3, cv::Scalar(100, 110, 120));
+    TEST_CHECK(cv::imwrite(path_a.string(), tiny));
+    TEST_CHECK(cv::imwrite(path_b.string(), tiny));
+
+    // Non-loop emits exactly 2 frames.
+    steel::ImageListSource single_pass({path_a, path_b}, 0, false);
+    steel::FramePacket pkt;
+    int count = 0;
+    while (single_pass.next(pkt)) {
+        ++count;
+    }
+    TEST_CHECK(count == 2);
+
+    // Loop with max_frames=5 cycles a, b, a, b, a.
+    steel::ImageListSource looped({path_a, path_b}, 5, true);
+    std::vector<std::string> names;
+    while (looped.next(pkt)) {
+        names.push_back(pkt.name);
+    }
+    TEST_CHECK(names == (std::vector<std::string>{"a.png", "b.png", "a.png", "b.png", "a.png"}));
+
+    // Loop with only missing paths returns false after one pass instead of spinning forever.
+    steel::ImageListSource missing(
+        {tmp_dir / "missing_1.png", tmp_dir / "missing_2.png"}, 0, true);
+    TEST_CHECK(!missing.next(pkt));
+}
+
+class MockDetector final : public steel::IDetector {
+public:
+    MockDetector(int delay_ms, int throw_on_call)
+        : delay_ms_(delay_ms), throw_on_call_(throw_on_call) {}
+
+    steel::PreprocessedData preprocess(const cv::Mat& bgr_image) const override {
+        steel::PreprocessedData prep;
+        prep.blob = {static_cast<float>(bgr_image.cols)};
+        prep.lb_info.orig_w = bgr_image.cols;
+        prep.lb_info.orig_h = bgr_image.rows;
+        prep.lb_info.target_w = bgr_image.cols;
+        prep.lb_info.target_h = bgr_image.rows;
+        return prep;
+    }
+
+    steel::RawOutput run_raw(const std::vector<float>& input_blob) override {
+        const int idx = call_count_.fetch_add(1, std::memory_order_relaxed);
+        if (throw_on_call_ >= 0 && idx == throw_on_call_) {
+            throw std::runtime_error("mock infer failure");
+        }
+        if (delay_ms_ > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
+        }
+        steel::RawOutput raw;
+        raw.shape = {1};
+        raw.data = {input_blob.empty() ? 0.0f : input_blob[0]};
+        return raw;
+    }
+
+    std::vector<steel::Detection> decode_and_postprocess(
+        const steel::RawOutput& /*raw*/,
+        const steel::LetterBoxInfo& /*lb*/) const override {
+        return {steel::Detection{1.0f, 2.0f, 10.0f, 12.0f, 0.9f, 0}};
+    }
+
+    std::string backend_name() const override { return "MockDetector"; }
+    void print_model_info() const override {}
+
+private:
+    int delay_ms_ = 0;
+    int throw_on_call_ = -1;
+    std::atomic<int> call_count_{0};
+};
+
+class SyntheticFrameSource final : public steel::IFrameSource {
+public:
+    explicit SyntheticFrameSource(int total_frames) : total_frames_(total_frames) {}
+
+    bool next(steel::FramePacket& out) override {
+        if (total_frames_ >= 0 && emitted_ >= total_frames_) {
+            return false;
+        }
+        out.frame_id = emitted_++;
+        out.name = "syn_" + std::to_string(out.frame_id) + ".png";
+        out.image = cv::Mat(32, 32, CV_8UC3, cv::Scalar(10, 20, 30));
+        out.read_ms = 0.05;
+        return true;
+    }
+
+private:
+    int total_frames_ = 0;
+    int emitted_ = 0;
+};
+
+void test_async_pipeline_mock_detector_and_signal_stop() {
+    cv::setNumThreads(1);
+    steel::install_signal_handlers();
+    SignalResetGuard guard;
+
+    steel::PipelineConfig cfg;
+    cfg.queue_capacity = 4;
+    cfg.overflow_policy = steel::OverflowPolicy::kBlock;
+    cfg.save_images = false;
+
+    // Subtest A: sync vs async exact parity on 30 synthetic frames.
+    {
+        MockDetector det_sync(0, -1);
+        SyntheticFrameSource src_sync(30);
+        const auto s_stats = steel::run_sync_pipeline(det_sync, src_sync, cfg);
+
+        MockDetector det_async(0, -1);
+        SyntheticFrameSource src_async(30);
+        const auto a_stats = steel::run_async_pipeline(det_async, src_async, cfg);
+
+        TEST_CHECK(s_stats.processed_frames == 30);
+        TEST_CHECK(a_stats.processed_frames == 30);
+        TEST_CHECK(s_stats.class_counts[0] == 30);
+        TEST_CHECK(a_stats.class_counts == s_stats.class_counts);
+    }
+
+    // Subtest B: infinite source with small kBlock queue stops cleanly within 500ms on signal.
+    {
+        steel::PipelineConfig stop_cfg = cfg;
+        stop_cfg.queue_capacity = 2;
+
+        MockDetector det(3, -1);
+        SyntheticFrameSource infinite_src(-1);
+
+        std::atomic<bool> stopper_fired{false};
+        std::thread stopper([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            stopper_fired.store(true, std::memory_order_release);
+            steel::request_stop_for_test();
+        });
+
+        const auto t_start = std::chrono::steady_clock::now();
+        const auto stats = steel::run_async_pipeline(det, infinite_src, stop_cfg);
+        const auto t_end = std::chrono::steady_clock::now();
+        stopper.join();
+
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(t_end - t_start).count();
+        TEST_CHECK(stopper_fired.load(std::memory_order_acquire));
+        TEST_CHECK(stats.processed_frames > 0);
+        TEST_CHECK(elapsed_ms < 500.0);
+
+        steel::reset_stop_for_test();
+    }
+
+    // Subtest C: exception thrown in t2_infer propagates cleanly without deadlock.
+    {
+        MockDetector failing_det(0, 4);
+        SyntheticFrameSource src(20);
+        bool caught_expected = false;
+        try {
+            (void)steel::run_async_pipeline(failing_det, src, cfg);
+        } catch (const std::runtime_error& e) {
+            caught_expected = (std::string(e.what()) == "mock infer failure");
+        }
+        TEST_CHECK(caught_expected);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -247,8 +468,13 @@ int main() {
         {"test_letterbox_and_restore_roundtrip", test_letterbox_and_restore_roundtrip},
         {"test_nms_per_class_and_agnostic", test_nms_per_class_and_agnostic},
         {"test_yolov5_lite_decoder_math", test_yolov5_lite_decoder_math},
+        {"test_signal_handler_and_eventfd", test_signal_handler_and_eventfd},
+        {"test_frame_source_loop_and_max_frames", test_frame_source_loop_and_max_frames},
+        {"test_async_pipeline_mock_detector_and_signal_stop",
+         test_async_pipeline_mock_detector_and_signal_stop},
     };
 
+    const int total = static_cast<int>(sizeof(tests) / sizeof(tests[0]));
     int failed = 0;
     for (const auto& t : tests) {
         try {
@@ -260,6 +486,6 @@ int main() {
         }
     }
 
-    std::cout << "Summary: " << (6 - failed) << "/6 tests passed.\n";
+    std::cout << "Summary: " << (total - failed) << "/" << total << " tests passed.\n";
     return failed == 0 ? 0 : 1;
 }

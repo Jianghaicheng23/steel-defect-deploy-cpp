@@ -1,0 +1,2 @@
+# Ubuntu 22.04 OpenCV 4.5.4 links libtbb.so.2, whose global task scheduler retains a 792-byte static pool at exit.
+leak:libtbb.so

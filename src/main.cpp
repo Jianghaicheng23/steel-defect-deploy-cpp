@@ -1,8 +1,6 @@
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cctype>
-#include <csignal>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -17,6 +15,7 @@
 #include "detector.hpp"
 #include "frame_source.hpp"
 #include "postprocess.hpp"
+#include "signal_handler.hpp"
 #include "types.hpp"
 #include "yolov5_lite_decoder.hpp"
 
@@ -32,12 +31,6 @@
 namespace fs = std::filesystem;
 
 namespace {
-
-std::atomic<bool> g_stop_requested{false};
-
-void handle_sigint(int /*signum*/) {
-    g_stop_requested.store(true, std::memory_order_relaxed);
-}
 
 // 输入源类型枚举：标识程序当前使用的输入来源。
 enum class InputKind {
@@ -74,12 +67,15 @@ struct CliOptions {
     // 异步队列配置：容量限制待处理任务数；队列满时按策略阻塞或丢弃旧任务。
     size_t queue_capacity = 8;
     steel::OverflowPolicy overflow_policy = steel::OverflowPolicy::kBlock;
+    bool queue_cap_specified = false;
+    bool overflow_specified = false;
     //默认使用阻塞策略
 
     // 输出与处理范围：可选保存标注图、导出 CSV，并限制视频帧数（0 表示不限）。
     bool save_images = true;
     std::string csv_path;
     int max_frames = 0;
+    bool loop = false;
 
     // 模型/后端选项及命令行行为开关。
     bool use_v5_class_thresh = false;
@@ -109,6 +105,7 @@ void print_usage(const char* prog) {
         << "  --save-images <0|1>       Save annotated output images (default: 1)\n"
         << "  --csv <path>              Export summary statistics to CSV file\n"
         << "  --max-frames <int>        Limit number of frames processed, 0=unlimited (default: 0)\n"
+        << "  --loop                    Loop image directory or video file until stop signal\n"
         << "  --mnn-precision <normal|low> MNN precision mode (default: normal)\n"
         << "  --use-v5-class-thresh     Enable NEU-DET per-class thresholds from my_detect_mnn.py\n"
         << "  --verbose                 Print per-frame detections\n"
@@ -158,6 +155,7 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
                 throw std::invalid_argument("--queue-cap must be > 0");
             }
             opts.queue_capacity = static_cast<size_t>(cap);
+            opts.queue_cap_specified = true;
         } else if (arg == "--overflow") {
             const std::string pol = need_value(i++, arg);
             if (pol == "block") {
@@ -167,6 +165,7 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             } else {
                 throw std::invalid_argument("--overflow must be 'block' or 'drop'");
             }
+            opts.overflow_specified = true;
         } else if (arg == "--save-images") {
             const int v = std::stoi(need_value(i++, arg));
             opts.save_images = (v != 0);
@@ -174,6 +173,8 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.csv_path = need_value(i++, arg);
         } else if (arg == "--max-frames") {
             opts.max_frames = std::stoi(need_value(i++, arg));
+        } else if (arg == "--loop") {
+            opts.loop = true;
         } else if (arg == "--use-v5-class-thresh") {
             opts.use_v5_class_thresh = true;
         } else if (arg == "--mnn-precision") {
@@ -223,8 +224,8 @@ std::string normalize_backend(const std::string& backend) {
 }
 
 std::unique_ptr<steel::IDetector> create_detector(const std::string& backend_in,
-                                                  steel::DetectorConfig& cfg,
-                                                  bool use_v5_class_thresh) {
+                                                  [[maybe_unused]] steel::DetectorConfig& cfg,
+                                                  [[maybe_unused]] bool use_v5_class_thresh) {
     const std::string backend = normalize_backend(backend_in);
     if (backend == "ort_v8") {
 #ifdef USE_ORT
@@ -313,10 +314,10 @@ std::unique_ptr<steel::IFrameSource> make_source(InputKind kind,
     // 将 CLI 输入类型适配为统一帧源，后续流水线无需区分图片、视频或摄像头。
     // 图片路径由上游收集后传入；视频路径/摄像头索引取自 opts。
     if (kind == InputKind::kSingleImage || kind == InputKind::kDirectory) {
-        return std::make_unique<steel::ImageListSource>(images, opts.max_frames);
+        return std::make_unique<steel::ImageListSource>(images, opts.max_frames, opts.loop);
     }//从图片中逐张读取图像，智能指针：在堆上创建ImageListSource对象，返回unique_ptr管理对象，将对象所有权交给调用方
     if (kind == InputKind::kVideoFile) {
-        return std::make_unique<steel::VideoCaptureSource>(opts.video_path, opts.max_frames);
+        return std::make_unique<steel::VideoCaptureSource>(opts.video_path, opts.max_frames, opts.loop);
     }
     if (kind == InputKind::kCamera) {
         return std::make_unique<steel::VideoCaptureSource>(opts.camera_index, opts.max_frames);
@@ -437,9 +438,9 @@ void run_single_image_benchmark(steel::IDetector& detector,
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::signal(SIGINT, handle_sigint);
-
     try {
+        steel::install_signal_handlers();
+
         CliOptions opts;
         if (!parse_args(argc, argv, opts)) {
             print_usage(argv[0]);
@@ -476,6 +477,12 @@ int main(int argc, char** argv) {
             kind = InputKind::kVideoFile;
         } else if (opts.camera_index >= 0) {
             kind = InputKind::kCamera;
+            if (!opts.queue_cap_specified) {
+                opts.queue_capacity = 2;
+            }
+            if (!opts.overflow_specified) {
+                opts.overflow_policy = steel::OverflowPolicy::kDropOldest;
+            }
         }
 
         std::string mode = opts.mode;
@@ -516,7 +523,7 @@ int main(int argc, char** argv) {
         if (mode == "sync") {//同步
             auto src = make_source(kind, images, opts);
             steel::PipelineStats stats =
-                steel::run_sync_pipeline(*detector, *src, pipe_cfg, &g_stop_requested);
+                steel::run_sync_pipeline(*detector, *src, pipe_cfg, nullptr);
             print_pipeline_stats("Sync Pipeline [" + detector->backend_name() + "]", stats);
             if (!opts.csv_path.empty()) {
                 steel::export_csv_report(opts.csv_path, stats, "sync", false);
@@ -525,7 +532,7 @@ int main(int argc, char** argv) {
         } else if (mode == "async") {
             auto src = make_source(kind, images, opts);
             steel::PipelineStats stats =
-                steel::run_async_pipeline(*detector, *src, pipe_cfg, &g_stop_requested);
+                steel::run_async_pipeline(*detector, *src, pipe_cfg, nullptr);
             print_pipeline_stats("3-Thread Async Pipeline [" + detector->backend_name() + "]", stats);
             if (!opts.csv_path.empty()) {
                 steel::export_csv_report(opts.csv_path, stats, "async", false);
@@ -534,13 +541,13 @@ int main(int argc, char** argv) {
         } else {
             auto src_sync = make_source(kind, images, opts);
             steel::PipelineStats sync_stats =
-                steel::run_sync_pipeline(*detector, *src_sync, pipe_cfg, &g_stop_requested);
+                steel::run_sync_pipeline(*detector, *src_sync, pipe_cfg, nullptr);
             print_pipeline_stats("Sync Baseline [" + detector->backend_name() + "]", sync_stats);
 
-            if (!g_stop_requested.load(std::memory_order_relaxed)) {
+            if (!steel::is_stop_requested()) {
                 auto src_async = make_source(kind, images, opts);
                 steel::PipelineStats async_stats =
-                    steel::run_async_pipeline(*detector, *src_async, pipe_cfg, &g_stop_requested);
+                    steel::run_async_pipeline(*detector, *src_async, pipe_cfg, nullptr);
                 print_pipeline_stats("3-Thread Async [" + detector->backend_name() + "]", async_stats);
                 print_compare_table(sync_stats, async_stats);
 
@@ -550,6 +557,10 @@ int main(int argc, char** argv) {
                     std::cout << "  CSV comparison saved: " << opts.csv_path << "\n";
                 }
             }
+        }
+        if (steel::is_stop_requested()) {
+            std::cout << "[Signal] Received signal " << steel::received_signal()
+                      << ", shutting down gracefully.\n";
         }
         return 0;
     } catch (const std::exception& e) {

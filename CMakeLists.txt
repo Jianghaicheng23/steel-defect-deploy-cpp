@@ -13,6 +13,12 @@ endif()
 
 option(ENABLE_ORT "Enable ONNX Runtime backend" ON)
 option(ENABLE_MNN "Enable MNN backend" OFF)
+option(ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+
+if(ENABLE_ASAN AND ENABLE_TSAN)
+    message(FATAL_ERROR "ENABLE_ASAN and ENABLE_TSAN cannot be enabled together; use separate build directories.")
+endif()
 
 find_package(OpenCV REQUIRED)
 find_package(Threads REQUIRED)
@@ -45,6 +51,7 @@ if(ENABLE_MNN)
 endif()
 
 set(STEEL_CORE_SOURCES
+    src/signal_handler.cpp
     src/preprocess.cpp
     src/postprocess.cpp
     src/yolov5_lite_decoder.cpp
@@ -74,6 +81,14 @@ target_link_libraries(steel_core PUBLIC
     Threads::Threads
 )
 
+if(ENABLE_ASAN)
+    target_compile_options(steel_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(steel_core PUBLIC -fsanitize=address,undefined)
+elseif(ENABLE_TSAN)
+    target_compile_options(steel_core PUBLIC -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(steel_core PUBLIC -fsanitize=thread)
+endif()
+
 if(ENABLE_ORT)
     target_include_directories(steel_core PUBLIC "${ORT_ROOT}/include")
     target_link_directories(steel_core PUBLIC "${ORT_ROOT}/lib")
@@ -95,7 +110,24 @@ enable_testing()
 add_executable(steel_tests tests/test_core.cpp)
 target_compile_options(steel_tests PRIVATE -Wall -Wextra)
 target_link_libraries(steel_tests PRIVATE steel_core)
-add_test(NAME steel_core_tests COMMAND steel_tests)
+
+if(ENABLE_TSAN)
+    find_program(SETARCH_EXE setarch)
+    if(SETARCH_EXE)
+        add_test(NAME steel_core_tests
+                 COMMAND ${SETARCH_EXE} ${CMAKE_SYSTEM_PROCESSOR} -R $<TARGET_FILE:steel_tests>)
+    else()
+        add_test(NAME steel_core_tests COMMAND steel_tests)
+    endif()
+    set_tests_properties(steel_core_tests PROPERTIES
+        ENVIRONMENT "TSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/tsan.supp:halt_on_error=1")
+elseif(ENABLE_ASAN)
+    add_test(NAME steel_core_tests COMMAND steel_tests)
+    set_tests_properties(steel_core_tests PROPERTIES
+        ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/tests/lsan.supp;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
+else()
+    add_test(NAME steel_core_tests COMMAND steel_tests)
+endif()
 
 if(STEEL_RPATHS)
     set_target_properties(steel_detect PROPERTIES BUILD_RPATH "${STEEL_RPATHS}")

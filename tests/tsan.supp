@@ -1,0 +1,3 @@
+# Ubuntu 22.04 OpenCV 4.5.4 imgcodecs calls libgdal.so.30 fallback on missing files, triggering a GDAL-internal lock-order-inversion warning.
+deadlock:libgdal.so
+deadlock:CPLAcquireMutex
