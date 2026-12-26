@@ -42,7 +42,7 @@ public:
      * @return true if pushed, false if the queue is closed (or closed while waiting).
      */
     bool push(T item) {
-        std::unique_lock<std::mutex> lock(mtx_);
+        std::unique_lock<std::mutex> lock(mtx_);//加锁
         if (closed_) {
             return false;
         }
@@ -65,8 +65,8 @@ public:
         }
 
         queue_.push(std::move(item));
-        lock.unlock();
-        cv_not_empty_.notify_one();
+        lock.unlock();//解锁
+        cv_not_empty_.notify_one();//唤醒消费者
         return true;
     }
 
@@ -74,7 +74,8 @@ public:
      * @brief Pop the front item into out_item, blocking until available or closed+empty.
      * @return true if an item was popped, false if closed and drained.
      */
-    bool pop(T& out_item) {
+    bool pop(T& out_item) 
+    {
         std::unique_lock<std::mutex> lock(mtx_);
         cv_not_empty_.wait(lock, [this]() {
             return closed_ || !queue_.empty();
@@ -87,7 +88,7 @@ public:
         out_item = std::move(queue_.front());
         queue_.pop();
         lock.unlock();
-        cv_not_full_.notify_one();
+        cv_not_full_.notify_one();//唤醒生产者
         return true;
     }
 

@@ -110,7 +110,7 @@ cv::Mat draw_detections(const cv::Mat& image,
     } else if (image.channels() == 4) {
         cv::cvtColor(image, canvas, cv::COLOR_BGRA2BGR);
     } else {
-        canvas = image.clone();
+        canvas = image.clone();//深拷贝
     }
 
     const int min_dim = std::min(canvas.cols, canvas.rows);

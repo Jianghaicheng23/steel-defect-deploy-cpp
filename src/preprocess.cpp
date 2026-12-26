@@ -61,7 +61,7 @@ LetterBoxInfo letterbox(const cv::Mat& src,
         } else {
             resized.copyTo(dst);
         }
-    } else {
+    } else {//非正方形的图片--->需要上下补边
         cv::copyMakeBorder(resized, dst,
                            pad_y, pad_bottom, pad_x, pad_right,
                            cv::BORDER_CONSTANT,
