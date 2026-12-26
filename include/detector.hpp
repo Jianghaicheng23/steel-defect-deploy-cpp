@@ -42,6 +42,15 @@ public:
     virtual std::vector<Detection> decode_and_postprocess(const RawOutput& raw,
                                                           const LetterBoxInfo& lb) const = 0;
 
+    // 可选无状态阈值覆盖重载；不修改检测器内部 config_，供热更新安全调用。
+    virtual std::vector<Detection> decode_and_postprocess(
+        const RawOutput& raw,
+        const LetterBoxInfo& lb,
+        const DecodeOverride* override_cfg) const {
+        (void)override_cfg;
+        return decode_and_postprocess(raw, lb);
+    }
+
     // 顺序执行预处理、推理和后处理，并分别记录三个阶段的耗时（毫秒）。
     InferResult infer(const cv::Mat& bgr_image) {
         using Clock = std::chrono::steady_clock;

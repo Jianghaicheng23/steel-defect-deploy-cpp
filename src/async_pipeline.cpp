@@ -13,7 +13,9 @@
 
 #include "metrics_collector.hpp"
 #include "postprocess.hpp"
+#include "runtime_config.hpp"
 #include "signal_handler.hpp"
+#include "telemetry_client.hpp"
 
 namespace fs = std::filesystem;
 
@@ -98,6 +100,119 @@ void finalize_averages(PipelineStats& stats,
     stats.avg_draw_save_ms = sum_draw_save / n;
 }
 
+class SafeImageSaver {
+public:
+    SafeImageSaver(std::string output_dir,
+                   bool rolling_mode,
+                   int save_ring_limit,
+                   int snapshot_ring_limit)
+        : output_dir_(std::move(output_dir)),
+          rolling_mode_(rolling_mode),
+          save_ring_limit_(save_ring_limit > 0 ? static_cast<size_t>(save_ring_limit) : 200),
+          snapshot_ring_limit_(snapshot_ring_limit > 0 ? static_cast<size_t>(snapshot_ring_limit)
+                                                       : 100) {}
+
+    void save_frame(const cv::Mat& vis, const std::string& orig_name) {
+        if (output_dir_.empty()) {
+            return;
+        }
+        if (!ensure_dir(fs::path(output_dir_), main_dir_ready_)) {
+            return;
+        }
+
+        fs::path out_path;
+        if (rolling_mode_) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "recent_%03zu.jpg",
+                          save_cursor_ % save_ring_limit_);
+            ++save_cursor_;
+            out_path = fs::path(output_dir_) / buf;
+        } else {
+            out_path = fs::path(output_dir_) / orig_name;
+        }
+        write_image_safe(out_path, vis);
+    }
+
+    void save_snapshot(const cv::Mat& vis) {
+        if (output_dir_.empty()) {
+            std::cerr << "[Snapshot] Warning: output_dir is empty, skipping snapshot.\n";
+            return;
+        }
+        const fs::path snap_dir = fs::path(output_dir_) / "snapshots";
+        if (!ensure_dir(snap_dir, snap_dir_ready_)) {
+            return;
+        }
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "snap_%03zu.jpg",
+                      snap_cursor_ % snapshot_ring_limit_);
+        ++snap_cursor_;
+        write_image_safe(snap_dir / buf, vis);
+    }
+
+private:
+    static bool ensure_dir(const fs::path& dir, bool& cached_ready) {
+        if (cached_ready) {
+            return true;
+        }
+        std::error_code ec;
+        if (fs::create_directories(dir, ec) || fs::is_directory(dir, ec)) {
+            cached_ready = true;
+            return true;
+        }
+        std::cerr << "[Save] Warning: failed to create directory " << dir << ": "
+                  << ec.message() << "\n";
+        return false;
+    }
+
+    static void write_image_safe(const fs::path& path, const cv::Mat& vis) {
+        try {
+            if (!cv::imwrite(path.string(), vis)) {
+                std::cerr << "[Save] Warning: cv::imwrite returned false for " << path << "\n";
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "[Save] Warning: failed to write " << path << ": " << e.what() << "\n";
+        }
+    }
+
+    std::string output_dir_;
+    bool rolling_mode_ = false;
+    size_t save_ring_limit_ = 200;
+    size_t snapshot_ring_limit_ = 100;
+    bool main_dir_ready_ = false;
+    bool snap_dir_ready_ = false;
+    size_t save_cursor_ = 0;
+    size_t snap_cursor_ = 0;
+};
+
+void count_detections(const std::vector<Detection>& dets,
+                      std::array<int, kNumClasses>& out_counts) {
+    out_counts.fill(0);
+    for (const auto& d : dets) {
+        if (d.class_id >= 0 && d.class_id < kNumClasses) {
+            out_counts[d.class_id] += 1;
+        }
+    }
+}
+
+DetectionEventPayload make_detection_event(const std::string& device_id,
+                                           int frame_id,
+                                           const std::string& frame_name,
+                                           double infer_ms,
+                                           int defect_count,
+                                           const std::array<int, kNumClasses>& counts) {
+    DetectionEventPayload ev;
+    ev.device_id = device_id;
+    ev.frame_id = frame_id;
+    ev.frame_name = frame_name;
+    ev.timestamp_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+    ev.infer_ms = infer_ms;
+    ev.defect_count = defect_count;
+    ev.class_counts = counts;
+    return ev;
+}
+
 }  // namespace
 
 bool export_csv_report(const std::string& csv_path,
@@ -160,16 +275,36 @@ PipelineStats run_sync_pipeline(IDetector& detector,
                                 std::atomic<bool>* external_stop) {
     using Clock = std::chrono::steady_clock;
 
-    if (cfg.save_images && !cfg.output_dir.empty()) {
-        fs::create_directories(cfg.output_dir);
-    }
-
     PipelineStats stats;
     stats.class_counts.fill(0);
 
+    RuntimeConfig local_runtime_cfg(
+        RuntimeConfigSnapshot{std::nullopt, std::nullopt, cfg.save_images, cfg.metrics_interval_ms});
+    RuntimeConfig& runtime_cfg =
+        (cfg.external_runtime_cfg != nullptr) ? *cfg.external_runtime_cfg : local_runtime_cfg;
+
+    SafeImageSaver saver(cfg.output_dir, cfg.is_stream_source || cfg.loop_source,
+                         cfg.save_ring_limit, cfg.snapshot_ring_limit);
     MetricsAggregator metrics_agg(512);
-    SystemSampler sampler;
-    (void)sampler.sample();  // Prime CPU baseline (single owner in sync loop).
+
+    const bool telemetry_enabled = !cfg.telemetry_host.empty() && cfg.telemetry_port > 0;
+    std::unique_ptr<TelemetryClient> telemetry;
+    std::unique_ptr<SystemSampler> local_sampler;
+    if (telemetry_enabled) {
+        TelemetryConfig tcfg;
+        tcfg.host = cfg.telemetry_host;
+        tcfg.port = cfg.telemetry_port;
+        tcfg.device_id = cfg.device_id;
+        tcfg.metrics_csv_path = cfg.metrics_csv_path;
+        telemetry = std::make_unique<TelemetryClient>(
+            std::move(tcfg), runtime_cfg, metrics_agg,
+            []() { return std::pair<uint64_t, uint64_t>{0, 0}; });
+        telemetry->start();
+    } else {
+        local_sampler = std::make_unique<SystemSampler>();
+        (void)local_sampler->sample();  // Prime CPU baseline (single owner in sync loop).
+    }
+
     auto last_metrics_tp = Clock::now();
     bool metrics_header_written = false;
     size_t snapshots_emitted = 0;
@@ -189,28 +324,30 @@ PipelineStats run_sync_pipeline(IDetector& detector,
             break;
         }
 
+        const RuntimeConfigSnapshot rcfg = runtime_cfg.snapshot();
+        const DecodeOverride ov = RuntimeConfig::to_decode_override(rcfg);
+        const bool snap_req = runtime_cfg.consume_snapshot_request();
+
         const auto t0 = Clock::now();
         PreprocessedData prep = detector.preprocess(pkt.image);
         const auto t1 = Clock::now();
         RawOutput raw = detector.run_raw(prep.blob);
         const auto t2 = Clock::now();
-        std::vector<Detection> dets = detector.decode_and_postprocess(raw, prep.lb_info);
+        std::vector<Detection> dets = detector.decode_and_postprocess(raw, prep.lb_info, &ov);
         const auto t3 = Clock::now();
 
         std::array<int, kNumClasses> frame_counts{};
         frame_counts.fill(0);
-        if (cfg.save_images) {
+        if (rcfg.save_images || snap_req) {
             cv::Mat vis = draw_detections(pkt.image, dets, frame_counts);
-            const fs::path out_path = fs::path(cfg.output_dir) / pkt.name;
-            if (!cv::imwrite(out_path.string(), vis)) {
-                throw std::runtime_error("Failed to write output image: " + out_path.string());
+            if (rcfg.save_images) {
+                saver.save_frame(vis, pkt.name);
+            }
+            if (snap_req) {
+                saver.save_snapshot(vis);
             }
         } else {
-            for (const auto& d : dets) {
-                if (d.class_id >= 0 && d.class_id < kNumClasses) {
-                    frame_counts[d.class_id] += 1;
-                }
-            }
+            count_detections(dets, frame_counts);
         }
         const auto t4 = Clock::now();
 
@@ -238,9 +375,13 @@ PipelineStats run_sync_pipeline(IDetector& detector,
 
         metrics_agg.record_frame(pkt.read_ms + prep_ms + infer_ms + post_ms + draw_save_ms,
                                  frame_defects);
-        if (cfg.metrics_interval_ms > 0 &&
-            (t4 - last_metrics_tp) >= std::chrono::milliseconds(cfg.metrics_interval_ms)) {
-            const SystemSample sys = sampler.sample();
+        if (telemetry && frame_defects > 0) {
+            (void)telemetry->enqueue_event(make_detection_event(
+                cfg.device_id, pkt.frame_id, pkt.name, infer_ms, frame_defects, frame_counts));
+        }
+        if (!telemetry && rcfg.metrics_interval_ms > 0 &&
+            (t4 - last_metrics_tp) >= std::chrono::milliseconds(rcfg.metrics_interval_ms)) {
+            const SystemSample sys = local_sampler->sample();
             const MetricsSnapshot snap = metrics_agg.make_snapshot(sys, 0, 0, 0);
             print_metrics_snapshot(snap);
             if (!cfg.metrics_csv_path.empty()) {
@@ -252,17 +393,24 @@ PipelineStats run_sync_pipeline(IDetector& detector,
     }
 
     const auto wall_end = Clock::now();
-    const SystemSample end_sys = sampler.sample();
     const LatencyPercentiles pct = metrics_agg.percentiles();
     stats.wall_clock_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
     stats.p50_total_ms = pct.p50_ms;
     stats.p95_total_ms = pct.p95_ms;
     stats.p99_total_ms = pct.p99_ms;
-    stats.peak_rss_mb = end_sys.peak_rss_mb;
-    stats.dropped_telemetry = 0;
-    if (!cfg.metrics_csv_path.empty() && stats.processed_frames > 0 && snapshots_emitted == 0) {
-        const MetricsSnapshot final_snap = metrics_agg.make_snapshot(end_sys, 0, 0, 0);
-        (void)append_metrics_csv(cfg.metrics_csv_path, final_snap, metrics_header_written);
+    if (telemetry) {
+        telemetry->stop();
+        stats.dropped_telemetry = telemetry->dropped_count();
+        stats.peak_rss_mb = telemetry->peak_rss_mb();
+    } else {
+        const SystemSample end_sys = local_sampler->sample();
+        stats.peak_rss_mb = end_sys.peak_rss_mb;
+        stats.dropped_telemetry = 0;
+        if (!cfg.metrics_csv_path.empty() && stats.processed_frames > 0 &&
+            snapshots_emitted == 0) {
+            const MetricsSnapshot final_snap = metrics_agg.make_snapshot(end_sys, 0, 0, 0);
+            (void)append_metrics_csv(cfg.metrics_csv_path, final_snap, metrics_header_written);
+        }
     }
     finalize_averages(stats, sum_read, sum_prep, sum_infer, sum_post, sum_draw_save);
     return stats;
@@ -273,10 +421,6 @@ PipelineStats run_async_pipeline(IDetector& detector,
                                  const PipelineConfig& cfg,
                                  std::atomic<bool>* external_stop) {
     using Clock = std::chrono::steady_clock;
-
-    if (cfg.save_images && !cfg.output_dir.empty()) {
-        fs::create_directories(cfg.output_dir);
-    }
 
     BoundedSafeQueue<PrepTask> q_prep_to_infer(cfg.queue_capacity, cfg.overflow_policy);
     BoundedSafeQueue<InferTask> q_infer_to_post(cfg.queue_capacity, cfg.overflow_policy);
@@ -289,9 +433,36 @@ PipelineStats run_async_pipeline(IDetector& detector,
     PipelineStats stats;
     stats.class_counts.fill(0);
 
+    RuntimeConfig local_runtime_cfg(
+        RuntimeConfigSnapshot{std::nullopt, std::nullopt, cfg.save_images, cfg.metrics_interval_ms});
+    RuntimeConfig& runtime_cfg =
+        (cfg.external_runtime_cfg != nullptr) ? *cfg.external_runtime_cfg : local_runtime_cfg;
+
+    SafeImageSaver saver(cfg.output_dir, cfg.is_stream_source || cfg.loop_source,
+                         cfg.save_ring_limit, cfg.snapshot_ring_limit);
     MetricsAggregator metrics_agg(512);
-    SystemSampler sampler;
-    (void)sampler.sample();  // Prime CPU baseline before spawning t3_post.
+
+    const bool telemetry_enabled = !cfg.telemetry_host.empty() && cfg.telemetry_port > 0;
+    std::unique_ptr<TelemetryClient> telemetry;
+    std::unique_ptr<SystemSampler> local_sampler;
+    if (telemetry_enabled) {
+        TelemetryConfig tcfg;
+        tcfg.host = cfg.telemetry_host;
+        tcfg.port = cfg.telemetry_port;
+        tcfg.device_id = cfg.device_id;
+        tcfg.metrics_csv_path = cfg.metrics_csv_path;
+        telemetry = std::make_unique<TelemetryClient>(
+            std::move(tcfg), runtime_cfg, metrics_agg,
+            [&q_prep_to_infer, &q_infer_to_post]() {
+                return std::pair<uint64_t, uint64_t>{q_prep_to_infer.dropped_count(),
+                                                     q_infer_to_post.dropped_count()};
+            });
+        telemetry->start();
+    } else {
+        local_sampler = std::make_unique<SystemSampler>();
+        (void)local_sampler->sample();  // Prime CPU baseline before spawning t3_post.
+    }
+
     bool metrics_header_written = false;
     size_t snapshots_emitted = 0;
 
@@ -378,34 +549,35 @@ PipelineStats run_async_pipeline(IDetector& detector,
             q_infer_to_post.close();
         });
 
-        // Stage 3: Decode + NMS + draw + disk I/O + statistics
+        // Stage 3: Decode + NMS + lazy draw/rolling save + metrics push
         t3_post = std::thread([&]() {
             try {
-                // Non-telemetry single sampler owner: only t3_post samples /proc while threads run.
+                // Single sampler owner: when telemetry is ON, t3_post never touches /proc.
                 auto last_metrics_tp = Clock::now();
                 InferTask task;
                 while (!abort_flag.load(std::memory_order_acquire) &&
                        q_infer_to_post.pop(task)) {
+                    const RuntimeConfigSnapshot rcfg = runtime_cfg.snapshot();
+                    const DecodeOverride ov = RuntimeConfig::to_decode_override(rcfg);
+                    const bool snap_req = runtime_cfg.consume_snapshot_request();
+
                     const auto t0 = Clock::now();
                     std::vector<Detection> dets =
-                        detector.decode_and_postprocess(task.raw, task.lb_info);
+                        detector.decode_and_postprocess(task.raw, task.lb_info, &ov);
                     const auto t1 = Clock::now();
 
                     std::array<int, kNumClasses> frame_counts{};
                     frame_counts.fill(0);
-                    if (cfg.save_images) {
+                    if (rcfg.save_images || snap_req) {
                         cv::Mat vis = draw_detections(task.orig_image, dets, frame_counts);
-                        const fs::path out_path = fs::path(cfg.output_dir) / task.name;
-                        if (!cv::imwrite(out_path.string(), vis)) {
-                            throw std::runtime_error("Failed to write output image: " +
-                                                     out_path.string());
+                        if (rcfg.save_images) {
+                            saver.save_frame(vis, task.name);
+                        }
+                        if (snap_req) {
+                            saver.save_snapshot(vis);
                         }
                     } else {
-                        for (const auto& d : dets) {
-                            if (d.class_id >= 0 && d.class_id < kNumClasses) {
-                                frame_counts[d.class_id] += 1;
-                            }
-                        }
+                        count_detections(dets, frame_counts);
                     }
                     const auto t2 = Clock::now();
 
@@ -434,10 +606,15 @@ PipelineStats run_async_pipeline(IDetector& detector,
                     metrics_agg.record_frame(
                         task.read_ms + task.prep_ms + task.infer_ms + post_ms + draw_save_ms,
                         frame_defects);
-                    if (cfg.metrics_interval_ms > 0 &&
+                    if (telemetry && frame_defects > 0) {
+                        (void)telemetry->enqueue_event(make_detection_event(
+                            cfg.device_id, task.frame_id, task.name, task.infer_ms,
+                            frame_defects, frame_counts));
+                    }
+                    if (!telemetry && rcfg.metrics_interval_ms > 0 &&
                         (t2 - last_metrics_tp) >=
-                            std::chrono::milliseconds(cfg.metrics_interval_ms)) {
-                        const SystemSample sys = sampler.sample();
+                            std::chrono::milliseconds(rcfg.metrics_interval_ms)) {
+                        const SystemSample sys = local_sampler->sample();
                         const MetricsSnapshot snap = metrics_agg.make_snapshot(
                             sys, q_prep_to_infer.dropped_count(),
                             q_infer_to_post.dropped_count(), 0);
@@ -457,7 +634,11 @@ PipelineStats run_async_pipeline(IDetector& detector,
                 q_infer_to_post.close();
             }
         });
-    }  // All 3 worker threads guaranteed joined before inspecting exceptions/stats.
+    }  // All 3 worker threads guaranteed joined before stopping telemetry / inspecting stats.
+
+    if (telemetry) {
+        telemetry->stop();
+    }
 
     if (exc_t1) {
         std::rethrow_exception(exc_t1);
@@ -470,20 +651,26 @@ PipelineStats run_async_pipeline(IDetector& detector,
     }
 
     const auto wall_end = Clock::now();
-    const SystemSample end_sys = sampler.sample();
     const LatencyPercentiles pct = metrics_agg.percentiles();
     stats.wall_clock_ms = std::chrono::duration<double, std::milli>(wall_end - wall_start).count();
     stats.dropped_stage1 = q_prep_to_infer.dropped_count();
     stats.dropped_stage2 = q_infer_to_post.dropped_count();
-    stats.dropped_telemetry = 0;
     stats.p50_total_ms = pct.p50_ms;
     stats.p95_total_ms = pct.p95_ms;
     stats.p99_total_ms = pct.p99_ms;
-    stats.peak_rss_mb = end_sys.peak_rss_mb;
-    if (!cfg.metrics_csv_path.empty() && stats.processed_frames > 0 && snapshots_emitted == 0) {
-        const MetricsSnapshot final_snap = metrics_agg.make_snapshot(
-            end_sys, stats.dropped_stage1, stats.dropped_stage2, stats.dropped_telemetry);
-        (void)append_metrics_csv(cfg.metrics_csv_path, final_snap, metrics_header_written);
+    if (telemetry) {
+        stats.dropped_telemetry = telemetry->dropped_count();
+        stats.peak_rss_mb = telemetry->peak_rss_mb();
+    } else {
+        const SystemSample end_sys = local_sampler->sample();
+        stats.peak_rss_mb = end_sys.peak_rss_mb;
+        stats.dropped_telemetry = 0;
+        if (!cfg.metrics_csv_path.empty() && stats.processed_frames > 0 &&
+            snapshots_emitted == 0) {
+            const MetricsSnapshot final_snap = metrics_agg.make_snapshot(
+                end_sys, stats.dropped_stage1, stats.dropped_stage2, stats.dropped_telemetry);
+            (void)append_metrics_csv(cfg.metrics_csv_path, final_snap, metrics_header_written);
+        }
     }
     finalize_averages(stats, sum_read, sum_prep, sum_infer, sum_post, sum_draw_save);
     return stats;

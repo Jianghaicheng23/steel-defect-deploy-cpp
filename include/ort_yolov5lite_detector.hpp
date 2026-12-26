@@ -23,6 +23,10 @@ public:
     RawOutput run_raw(const std::vector<float>& input_blob) override;
     std::vector<Detection> decode_and_postprocess(const RawOutput& raw,
                                                   const LetterBoxInfo& lb) const override;
+    std::vector<Detection> decode_and_postprocess(
+        const RawOutput& raw,
+        const LetterBoxInfo& lb,
+        const DecodeOverride* override_cfg) const override;
 
     std::string backend_name() const override { return "ONNXRuntime-CPU (YOLOv5-Lite)"; }
     void print_model_info() const override;

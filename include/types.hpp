@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <opencv2/core.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -89,6 +90,12 @@ struct DetectorConfig {
     bool class_agnostic_nms = false;  // false: per-class NMS; true: global NMS
     std::vector<float> class_conf_thresholds;  // 可选：各类别单独的置信度阈值。
     bool mnn_low_precision = false;            // 是否启用 MNN 低精度推理。
+};
+
+// 无状态解码阈值覆盖参数；独立 optional 控制 conf 与 iou，避免误覆盖分类别阈值。
+struct DecodeOverride {
+    std::optional<float> conf_threshold;
+    std::optional<float> iou_threshold;
 };
 
 }  // namespace steel

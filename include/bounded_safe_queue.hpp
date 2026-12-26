@@ -93,6 +93,22 @@ public:
     }
 
     /**
+     * @brief Non-blocking pop from the front of the queue.
+     * @return true if an item was popped, false if empty.
+     */
+    bool try_pop(T& out_item) {
+        std::unique_lock<std::mutex> lock(mtx_);
+        if (queue_.empty()) {
+            return false;
+        }
+        out_item = std::move(queue_.front());
+        queue_.pop();
+        lock.unlock();
+        cv_not_full_.notify_one();
+        return true;
+    }
+
+    /**
      * @brief Close the queue and wake up all blocked producers and consumers.
      */
     void close() {

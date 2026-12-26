@@ -8,6 +8,7 @@
 #include "bounded_safe_queue.hpp"
 #include "detector.hpp"
 #include "frame_source.hpp"
+#include "runtime_config.hpp"
 #include "types.hpp"
 
 namespace steel {
@@ -28,6 +29,13 @@ struct PipelineConfig {
     int metrics_interval_ms = 2000;
     std::string metrics_csv_path;
     bool loop_source = false;
+    bool is_stream_source = false;
+    int save_ring_limit = 200;
+    int snapshot_ring_limit = 100;
+    std::string telemetry_host;
+    int telemetry_port = 0;
+    std::string device_id = "rpi4b-line1";
+    RuntimeConfig* external_runtime_cfg = nullptr;
 };
 
 // 一次流水线运行的统计结果。可默认构造，成员提供各阶段耗时、丢帧数和类别计数。

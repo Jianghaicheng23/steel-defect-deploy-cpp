@@ -160,6 +160,13 @@ RawOutput OrtYoloV8Detector::run_raw(const std::vector<float>& input_blob) {
 
 std::vector<Detection> OrtYoloV8Detector::decode_and_postprocess(const RawOutput& raw,
                                                                  const LetterBoxInfo& lb) const {
+    return decode_and_postprocess(raw, lb, nullptr);
+}
+
+std::vector<Detection> OrtYoloV8Detector::decode_and_postprocess(
+    const RawOutput& raw,
+    const LetterBoxInfo& lb,
+    const DecodeOverride* override_cfg) const {
     if (raw.shape.size() != 3 || raw.shape[0] != 1) {
         throw std::runtime_error("Expected [1, C, N] raw output shape, got " +
                                  format_shape(raw.shape));
@@ -177,8 +184,17 @@ std::vector<Detection> OrtYoloV8Detector::decode_and_postprocess(const RawOutput
     }
 
     const int num_classes = channels - 4;
+    const bool has_conf_override =
+        override_cfg != nullptr && override_cfg->conf_threshold.has_value();
+    const float effective_conf =
+        has_conf_override ? *override_cfg->conf_threshold : config_.conf_threshold;
+    const float effective_iou =
+        (override_cfg != nullptr && override_cfg->iou_threshold.has_value())
+            ? *override_cfg->iou_threshold
+            : config_.iou_threshold;
     const bool use_per_class_thresh =
-        config_.class_conf_thresholds.size() == static_cast<size_t>(num_classes);
+        !has_conf_override &&
+        (config_.class_conf_thresholds.size() == static_cast<size_t>(num_classes));
 
     const float* data = raw.data.data();
     std::vector<Detection> candidates;
@@ -198,7 +214,7 @@ std::vector<Detection> OrtYoloV8Detector::decode_and_postprocess(const RawOutput
 
         const float thresh = use_per_class_thresh
                                  ? config_.class_conf_thresholds[best_cls]
-                                 : config_.conf_threshold;
+                                 : effective_conf;
         if (best_score < thresh) {
             continue;
         }
@@ -218,7 +234,8 @@ std::vector<Detection> OrtYoloV8Detector::decode_and_postprocess(const RawOutput
         candidates.push_back(det);
     }
 
-    std::vector<Detection> kept = nms(std::move(candidates), config_.iou_threshold, config_.class_agnostic_nms);
+    std::vector<Detection> kept =
+        nms(std::move(candidates), effective_iou, config_.class_agnostic_nms);
     restore_coordinates(kept, lb);
     return kept;
 }

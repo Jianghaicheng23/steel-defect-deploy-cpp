@@ -78,6 +78,10 @@ struct CliOptions {
     bool loop = false;
     int metrics_interval_ms = 2000;
     std::string metrics_csv_path;
+    int save_ring_limit = 200;
+    std::string telemetry_host;
+    int telemetry_port = 0;
+    std::string device_id = "rpi4b-line1";
 
     // 模型/后端选项及命令行行为开关。
     bool use_v5_class_thresh = false;
@@ -110,6 +114,10 @@ void print_usage(const char* prog) {
         << "  --loop                    Loop image directory or video file until stop signal\n"
         << "  --metrics-interval-ms <int> Periodic runtime metrics interval >= 500 ms (default: 2000)\n"
         << "  --metrics-csv <path>      Append periodic runtime metrics snapshots to CSV\n"
+        << "  --save-ring-limit <int>   Rolling image cap for video/camera/loop (default: 200)\n"
+        << "  --telemetry-host <ip>     Enable optional TCP telemetry/control server host\n"
+        << "  --telemetry-port <int>    Enable optional TCP telemetry/control server port (1-65535)\n"
+        << "  --device-id <name>        Device ID reported in telemetry frames (default: rpi4b-line1)\n"
         << "  --mnn-precision <normal|low> MNN precision mode (default: normal)\n"
         << "  --use-v5-class-thresh     Enable NEU-DET per-class thresholds from my_detect_mnn.py\n"
         << "  --verbose                 Print per-frame detections\n"
@@ -187,6 +195,22 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
             opts.metrics_interval_ms = interval;
         } else if (arg == "--metrics-csv") {
             opts.metrics_csv_path = need_value(i++, arg);
+        } else if (arg == "--save-ring-limit") {
+            const int lim = std::stoi(need_value(i++, arg));
+            if (lim < 1) {
+                throw std::invalid_argument("--save-ring-limit must be >= 1");
+            }
+            opts.save_ring_limit = lim;
+        } else if (arg == "--telemetry-host") {
+            opts.telemetry_host = need_value(i++, arg);
+        } else if (arg == "--telemetry-port") {
+            const int port = std::stoi(need_value(i++, arg));
+            if (port < 1 || port > 65535) {
+                throw std::invalid_argument("--telemetry-port must be in [1, 65535]");
+            }
+            opts.telemetry_port = port;
+        } else if (arg == "--device-id") {
+            opts.device_id = need_value(i++, arg);
         } else if (arg == "--use-v5-class-thresh") {
             opts.use_v5_class_thresh = true;
         } else if (arg == "--mnn-precision") {
@@ -219,9 +243,16 @@ bool parse_args(int argc, char** argv, CliOptions& opts) {
         throw std::invalid_argument("--mode must be one of: sync, async, compare");
     }
     if (opts.warmup_runs < 0 || opts.benchmark_runs <= 0 ||
-        opts.num_threads <= 0 || opts.max_frames < 0 || opts.metrics_interval_ms < 500) {
+        opts.num_threads <= 0 || opts.max_frames < 0 ||
+        opts.metrics_interval_ms < 500 || opts.save_ring_limit < 1) {
         throw std::invalid_argument(
-            "Invalid numeric option (--warmup >= 0, --runs/--threads > 0, --max-frames >= 0, --metrics-interval-ms >= 500)");
+            "Invalid numeric option (--warmup >= 0, --runs/--threads > 0, --max-frames >= 0, --metrics-interval-ms >= 500, --save-ring-limit >= 1)");
+    }
+    const bool has_host = !opts.telemetry_host.empty();
+    const bool has_port = (opts.telemetry_port > 0);
+    if (has_host != has_port) {
+        throw std::invalid_argument(
+            "Specify both --telemetry-host and --telemetry-port together");
     }
     return true;
 }
@@ -344,7 +375,9 @@ void print_pipeline_stats(const std::string& title, const steel::PipelineStats& 
     std::cout << std::fixed << std::setprecision(2)
               << "\n=== " << title << " ===\n"
               << "  Frames      : " << s.processed_frames
-              << " (dropped s1=" << s.dropped_stage1 << ", s2=" << s.dropped_stage2 << ")\n"
+              << " (dropped s1=" << s.dropped_stage1
+              << ", s2=" << s.dropped_stage2
+              << ", tel=" << s.dropped_telemetry << ")\n"
               << "  Wall Clock  : " << s.wall_clock_ms << " ms\n"
               << "  Throughput  : " << s.fps() << " FPS\n"
               << "  Avg Stage   : read=" << s.avg_read_ms
@@ -539,6 +572,12 @@ int main(int argc, char** argv) {
         pipe_cfg.metrics_interval_ms = opts.metrics_interval_ms;
         pipe_cfg.metrics_csv_path = opts.metrics_csv_path;
         pipe_cfg.loop_source = opts.loop;
+        pipe_cfg.is_stream_source =
+            (kind == InputKind::kVideoFile || kind == InputKind::kCamera || opts.loop);
+        pipe_cfg.save_ring_limit = opts.save_ring_limit;
+        pipe_cfg.telemetry_host = opts.telemetry_host;
+        pipe_cfg.telemetry_port = opts.telemetry_port;
+        pipe_cfg.device_id = opts.device_id;
 
         if (mode == "sync") {//同步
             auto src = make_source(kind, images, opts);

@@ -59,7 +59,8 @@ std::vector<float> YoloV5LiteDecoder::default_class_thresholds() {
 
 std::vector<Detection> YoloV5LiteDecoder::decode(const RawOutput& raw,
                                                  const LetterBoxInfo& lb,
-                                                 const DetectorConfig& cfg) const {
+                                                 const DetectorConfig& cfg,
+                                                 const DecodeOverride* override_cfg) const {
     int num_pred = 0;
     int num_out = 0;
 
@@ -90,8 +91,17 @@ std::vector<Detection> YoloV5LiteDecoder::decode(const RawOutput& raw,
     }
 
     const int num_classes = num_out - 5;
+    const bool has_conf_override =
+        override_cfg != nullptr && override_cfg->conf_threshold.has_value();
+    const float effective_conf =
+        has_conf_override ? *override_cfg->conf_threshold : cfg.conf_threshold;
+    const float effective_iou =
+        (override_cfg != nullptr && override_cfg->iou_threshold.has_value())
+            ? *override_cfg->iou_threshold
+            : cfg.iou_threshold;
     const bool use_per_class_thresh =
-        cfg.class_conf_thresholds.size() == static_cast<size_t>(num_classes);
+        !has_conf_override &&
+        (cfg.class_conf_thresholds.size() == static_cast<size_t>(num_classes));
 
     const float* data = raw.data.data();
     std::vector<Detection> candidates;
@@ -122,7 +132,7 @@ std::vector<Detection> YoloV5LiteDecoder::decode(const RawOutput& raw,
                     const float best_score = obj * best_cls_prob;
                     const float thresh = use_per_class_thresh
                                              ? cfg.class_conf_thresholds[best_cls]
-                                             : cfg.conf_threshold;
+                                             : effective_conf;
                     if (best_score <= thresh) {
                         continue;
                     }
@@ -148,7 +158,7 @@ std::vector<Detection> YoloV5LiteDecoder::decode(const RawOutput& raw,
     }
 
     restore_coordinates(candidates, lb);
-    return nms(std::move(candidates), cfg.iou_threshold, cfg.class_agnostic_nms);
+    return nms(std::move(candidates), effective_iou, cfg.class_agnostic_nms);
 }
 
 }  // namespace steel

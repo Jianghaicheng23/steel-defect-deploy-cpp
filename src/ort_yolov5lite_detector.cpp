@@ -155,7 +155,14 @@ RawOutput OrtYoloV5LiteDetector::run_raw(const std::vector<float>& input_blob) {
 std::vector<Detection> OrtYoloV5LiteDetector::decode_and_postprocess(
     const RawOutput& raw,
     const LetterBoxInfo& lb) const {
-    return decoder_.decode(raw, lb, config_);
+    return decoder_.decode(raw, lb, config_, nullptr);
+}
+
+std::vector<Detection> OrtYoloV5LiteDetector::decode_and_postprocess(
+    const RawOutput& raw,
+    const LetterBoxInfo& lb,
+    const DecodeOverride* override_cfg) const {
+    return decoder_.decode(raw, lb, config_, override_cfg);
 }
 
 }  // namespace steel

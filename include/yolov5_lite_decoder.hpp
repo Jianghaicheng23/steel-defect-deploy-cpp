@@ -24,7 +24,8 @@ public:
 
     std::vector<Detection> decode(const RawOutput& raw,
                                   const LetterBoxInfo& lb,
-                                  const DetectorConfig& cfg) const;
+                                  const DetectorConfig& cfg,
+                                  const DecodeOverride* override_cfg = nullptr) const;
 
 private:
     struct LayerMeta {
