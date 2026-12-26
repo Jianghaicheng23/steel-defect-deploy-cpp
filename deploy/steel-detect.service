@@ -1,0 +1,40 @@
+[Unit]
+Description=Steel Defect Detection Edge Inference Service (v2.1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust User, WorkingDirectory, MNN lib path, and --telemetry-host for your Raspberry Pi.
+User=pi
+SupplementaryGroups=video
+WorkingDirectory=/home/pi/steel_defect_deploy_cpp
+Environment=LD_LIBRARY_PATH=/home/pi/steel_defect_deploy_cpp/third_party/MNN/build
+ExecStart=/home/pi/steel_defect_deploy_cpp/build/steel_detect \
+    --backend mnn_v5lite \
+    --use-v5-class-thresh \
+    --mnn-precision low \
+    --model /home/pi/steel_defect_deploy_cpp/models/best_se.mnn \
+    --camera 0 \
+    --mode async \
+    --threads 4 \
+    --queue-cap 2 \
+    --overflow drop \
+    --save-images 0 \
+    --output /home/pi/steel_defect_deploy_cpp/output/service \
+    --metrics-interval-ms 2000 \
+    --metrics-csv /home/pi/steel_defect_deploy_cpp/output/service_metrics.csv \
+    --telemetry-host 192.168.1.100 \
+    --telemetry-port 9000 \
+    --device-id rpi4b-line1
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+# Fallback upper bound if a disconnected USB UVC camera blocks inside V4L2 cap_.read().
+TimeoutStopSec=10
+MemoryMax=512M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
